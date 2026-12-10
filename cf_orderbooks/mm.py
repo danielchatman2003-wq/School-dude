@@ -219,7 +219,7 @@ class Trader:
         self.exit_retry = 0.0
         self.held = {}          # ticker -> (opened_ts, entry price)
         self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
-        self.brti_hist = deque(maxlen=600)  # (ts, our BRTI) every 50 ms, last 30 s
+        self.brti_hist = deque(maxlen=2400)  # (ts, our BRTI) every 50 ms, last 120 s
         self.venue_hist = {}    # (ts, mid) per exchange book - ALL of our exchanges
         self.sigma_hist = deque(maxlen=900)  # sigma1s once a second, last 15 min
         self.entering = False
@@ -380,7 +380,7 @@ class Trader:
                 return None, None, "scalp: waiting for a clear move"
             entry = hs[1]
             # target: 2c at first, 1c once we've held for --scalp-tp-step seconds
-            tp_d = a.scalp_tp if now - hs[0] < a.scalp_tp_step else min(a.scalp_tp, 0.01)
+            tp_d = self.scalp_target_c() / 100 if now - hs[0] < a.scalp_tp_step else 0.01
             if self.scalp_scratch:
                 tp_d = 0.0      # move died: sell at what we paid - never lower
             if inv > 0:
@@ -516,86 +516,71 @@ class Trader:
         return None
 
     def scalp_signal(self, now, b):
-        """The user's rule. +1 = BRTI flying up (buy YES), -1 = flying down (buy NO), 0 = no.
-        - BRTI moved at least --scalp-k x its normal move over --scalp-window seconds
-        - with size behind it: most 0.2 s steps in the window went that way (not one print)
-        - still moving in the last half-second (not after the move already happened)
-        - the 60 s running average is moving the same way
-        - still time left (not the last --scalp-min-time seconds)
-        - Kalshi's spread is 1 cent, so a 1-2 cent target is reachable"""
+        """+1 = direction UP has built (scalp YES), -1 = DOWN has built (scalp NO), 0 = no.
+        Direction built (all over the last --scalp-regime seconds):
+          - BRTI moved at least --scalp-trend $ one way
+          - and moved cleanly: net move / total path >= --scalp-er (a choppy window has
+            lots of back-and-forth, so this ratio is low and we stay out)
+          - the 60-RTI average (full 60 values) trended the same way, BRTI beyond it
+          - most of ALL our exchange books moved the same way
+          - still time left, Kalshi spread 1 cent
+        While it holds, the bot keeps scalping 1-2 cents in that direction."""
         a = self.a
         tleft = b.close_ts - now
         sig, p_now = self.sigma.value, self.rep.value
-        p_w = self._brti_ago(now, a.scalp_window)
-        p_last = self._brti_ago(now, 0.5)
-        if None in (sig, p_now, p_w, p_last):
+        if sig is None or p_now is None:
             self.last_signal = "warming up"
             return 0
         if tleft < a.scalp_min_time:
             self.last_signal = f"last {a.scalp_min_time:.0f}s of the window: no entries"
             return 0
-        move = p_now - p_w
-        need = a.scalp_k * sig * math.sqrt(a.scalp_window)
-        d = 1 if move > 0 else -1
-        pts = [p for t, p in self.brti_hist if now - t <= a.scalp_window][::4]      # 0.2 s steps
-        steps = [y - x for x, y in zip(pts, pts[1:]) if y != x]
-        share = sum(1 for x in steps if x * d > 0) / len(steps) if steps else 0.0
         sec = int(now)
         avg_now, n_now = self.rep.avg60(sec)
-        avg_then, n_then = self.rep.avg60(sec - max(int(a.scalp_window), 1))
-        if n_now < 60 or n_then < 60:       # the setup needs a full 60-RTI average
-            self.last_signal = f"60-RTI average not full yet ({n_now}/60 seconds)"
-            return 0
-        avg_move = (avg_now - avg_then) if avg_now is not None and avg_then is not None else 0.0
-        # 60-RTI DIRECTION: how the 60-second average itself moved over the build window,
-        # and how far BRTI now sits beyond that average (price leading its average = momentum)
         avg_b, n_b = self.rep.avg60(sec - int(a.scalp_build))
-        avg_trend = (avg_now - avg_b) if avg_b is not None and n_b >= 60 else 0.0
+        if n_now < 60 or n_b < 60:
+            self.last_signal = f"60-RTI average not full yet ({n_now}/60)"
+            return 0
+        pts = [p for t, p in self.brti_hist if now - t <= a.scalp_regime][::20]     # 1 s samples
+        if len(pts) < a.scalp_regime * 0.8:
+            self.last_signal = "collecting BRTI history"
+            return 0
+        net = pts[-1] - pts[0]
+        path = sum(abs(y - x) for x, y in zip(pts, pts[1:])) or 1e-9
+        er = abs(net) / path
+        d = 1 if net > 0 else -1
+        avg_trend = avg_now - avg_b
         lead = p_now - avg_now
-        k_bid, k_ask = b.yes_bid(), b.yes_ask()
-        spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
-        self.last_signal = (f"BRTI {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  same-way steps {share:.0%}"
-                            f"  last 0.5s {p_now - p_last:+.2f}  60-RTI avg {avg_now:,.2f} ({n_now}) moved {avg_move:+.2f}"
-                            f" / {avg_trend:+.2f} over {a.scalp_build:g}s  BRTI vs avg {lead:+.2f}"
-                            f" vs strike {avg_now - (self.offset or 0.0) - b.strike:+.2f}"
-                            f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
-        # MOMENTUM HAS BUILT: a big move in $ (not just big vs a quiet market), and the
-        # longer --scalp-build window moved the same way, by more
-        p_build = self._brti_ago(now, a.scalp_build)
-        build = (p_now - p_build) if p_build is not None else 0.0
-        # HIGH VOL: volatility right now well above its usual level (last 15 min median)
-        base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else None
-        vol_ratio = sig / base if base else 0.0
-        # ALL OUR EXCHANGES AGREE: every live book we stream (the 7 CF exchanges, Binance,
-        # Bybit, OKX, Bitget, Deribit, Hyperliquid, Coinbase perp, Kalshi perp, ...) must
-        # mostly have moved the same way by at least half the minimum move
-        agree, seen, against = 0, 0, []
+        agree, seen = 0, 0
         for k, dq in self.venue_hist.items():
             if not dq or now - dq[-1][0] > 2:
                 continue
-            old = next((m for t, m in reversed(dq) if now - t >= a.scalp_window), None)
+            old = next((m for t, m in reversed(dq) if now - t >= a.scalp_regime), None)
             if old is None:
                 continue
             seen += 1
-            if (dq[-1][1] - old) * d >= a.scalp_min_move / 2:
+            if (dq[-1][1] - old) * d >= a.scalp_agree_move:
                 agree += 1
-            else:
-                against.append(k[0])
-        self.last_against = against
-        self.last_signal += (f"  | build {build:+.2f}$/{a.scalp_build:g}s  vol x{vol_ratio:.2f}"
-                             f"  exchanges agree {agree}/{seen}")
+        base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else sig
+        self.last_vol_ratio = sig / base if base else 1.0
+        k_bid, k_ask = b.yes_bid(), b.yes_ask()
+        spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
+        state = "CHOP" if er < a.scalp_er else ("UP" if d > 0 else "DOWN")
+        self.last_signal = (f"{state}  BRTI {net:+.2f}$/{a.scalp_regime:g}s  clean {er:.0%} (need {a.scalp_er:.0%})"
+                            f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
+                            f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
+                            f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
+                            f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
         if spread is None or spread > 0.01 + 1e-9:
             return 0
-        if abs(move) < a.scalp_min_move or build * d < max(abs(move), a.scalp_min_move * 1.5) \
-                or vol_ratio < a.scalp_vol_mult or seen < 10 or agree < a.scalp_agree * seen \
-                or avg_trend * d < a.scalp_avg_trend or lead * d < a.scalp_avg_lead:
+        if er < a.scalp_er or abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
+                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
             return 0
-        if abs(move) >= need and share >= a.scalp_consistency and (p_now - p_last) * d > 0 \
-                and avg_move * d > 0:
-            price = k_ask if d > 0 else k_bid
-            if 0.05 <= price <= 0.95:
-                return d
-        return 0
+        price = k_bid if d > 0 else k_ask
+        return d if 0.05 <= price <= 0.95 else 0
+
+    def scalp_target_c(self):
+        """1 cent normally, 2 cents when volatility is high."""
+        return 2 if getattr(self, "last_vol_ratio", 1.0) >= self.a.scalp_vol_hi else 1
 
     def scalp_stalled(self, now):
         """The move died or reversed: BRTI made no progress our way over --scalp-stall s."""
@@ -655,6 +640,10 @@ class Trader:
                     self.scalp_scratch = True
                     print(f"SCALP move reversed (BRTI gave back ${give_back:.2f}): sell moved to the entry price",
                           flush=True)
+            self.scalp_signal(now, b)           # keep reading the market while we hold
+            if self.last_signal.startswith("CHOP") and not self.scalp_scratch:
+                self.scalp_scratch = True
+                print("SCALP window turned choppy: sell moved to the entry price", flush=True)
             if now - opened > self.a.scalp_max_hold and not self.scalp_scratch:
                 self.scalp_scratch = True
                 print(f"SCALP held {now - opened:.0f}s: sell moved to the entry price", flush=True)
@@ -857,7 +846,7 @@ class Trader:
                 if bk_ is not None and now - bk_.last_ts < 2:
                     bb, ba = bk_.best_bid(), bk_.best_ask()
                     if bb is not None and ba is not None and bb < ba:
-                        self.venue_hist.setdefault(k, deque(maxlen=600)).append((now, (bb + ba) / 2))
+                        self.venue_hist.setdefault(k, deque(maxlen=2400)).append((now, (bb + ba) / 2))
             if self.sigma.value and (not self.sigma_hist or now - self.sigma_hist[-1][0] >= 1):
                 self.sigma_hist.append((now, self.sigma.value))
             if b is not self.market:
@@ -1176,36 +1165,27 @@ def main():
                     help="close by taking Kalshi's price when it beats fair by fee + this")
     ap.add_argument("--strategy", choices=["mm", "scalp"], default="mm",
                     help="mm = market making; scalp = momentum micro-scalps")
-    ap.add_argument("--scalp-window", type=float, default=3.0, help="seconds the BRTI move is measured over")
-    ap.add_argument("--scalp-k", type=float, default=2.0, help="move must be k x BRTI's normal move")
-    ap.add_argument("--scalp-consistency", type=float, default=0.6,
-                    help="share of 0.2 s steps going the move's way (size behind it, not one print)")
-    ap.add_argument("--scalp-min-move", type=float, default=15.0,
-                    help="BRTI must move at least this many $ over the window (pushing hard)")
-    ap.add_argument("--scalp-build", type=float, default=10.0,
-                    help="the move must have built over this many seconds (same way, bigger)")
-    ap.add_argument("--scalp-vol-mult", type=float, default=1.3,
-                    help="volatility now must be this many times its 15-min median")
-    ap.add_argument("--scalp-agree", type=float, default=0.8,
-                    help="share of ALL our live exchange books that must move the same way")
+    ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
+    ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
+    ap.add_argument("--scalp-er", type=float, default=0.5,
+                    help="clean-move ratio (net / total path) needed; below it the window is chopping")
+    ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
     ap.add_argument("--scalp-avg-trend", type=float, default=2.0,
-                    help="the 60-RTI average must have moved this many $ our way over the build window")
-    ap.add_argument("--scalp-avg-lead", type=float, default=15.0,
-                    help="BRTI must sit this many $ beyond its 60-RTI average in the move's direction")
-    ap.add_argument("--scalp-tp", type=float, default=0.02, help="resting sell this far above entry")
+                    help="the 60-RTI average must have moved this many $ our way over --scalp-build")
+    ap.add_argument("--scalp-agree", type=float, default=0.8, help="share of ALL exchange books agreeing")
+    ap.add_argument("--scalp-agree-move", type=float, default=5.0,
+                    help="$ each exchange must have moved our way over the regime window")
+    ap.add_argument("--scalp-vol-hi", type=float, default=1.2, help="vol x its 15-min median for a 2c target")
     ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
-    ap.add_argument("--scalp-entry-ttl", type=float, default=3.0,
-                    help="the maker entry rests this long after the last signal, then is cancelled")
+    ap.add_argument("--scalp-entry-ttl", type=float, default=2.0, help="maker entry rests this long after a signal")
     ap.add_argument("--scalp-rev-k", type=float, default=1.0,
-                    help="exit when BRTI gives back k x its normal 3 s move from its best since entry")
-    ap.add_argument("--scalp-max-hold", type=float, default=60,
-                    help="after N s the sell drops to the entry price")
+                    help="direction lost if BRTI gives back k x its normal 3 s move from its best since entry")
+    ap.add_argument("--scalp-max-hold", type=float, default=60, help="after N s the sell drops to the entry price")
     ap.add_argument("--scalp-allow-loss", action="store_true",
                     help="allow the final close in the last --taker-before seconds below entry")
-    ap.add_argument("--scalp-stall", type=float, default=1.0, help=argparse.SUPPRESS)
-    ap.add_argument("--scalp-grace", type=float, default=0.5, help=argparse.SUPPRESS)
     ap.add_argument("--scalp-min-time", type=float, default=90, help="no entries in the last N seconds")
-    ap.add_argument("--scalp-cooldown", type=float, default=2.0, help="seconds between scalps")
+    ap.add_argument("--scalp-cooldown", type=float, default=0.5, help="seconds between scalps")
+    ap.add_argument("--scalp-window", type=float, default=3.0, help=argparse.SUPPRESS)
     ap.add_argument("--hold-soft", type=float, default=8,
                     help="after N s holding, the closing order goes to the front of Kalshi's book")
     ap.add_argument("--hold-max", type=float, default=20,
