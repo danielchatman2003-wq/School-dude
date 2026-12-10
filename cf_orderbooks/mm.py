@@ -215,6 +215,8 @@ class Trader:
         self.fills = 0
         self.rest_errors = 0
         self.fair_hist = deque(maxlen=400)   # (ts, fair) every 50 ms, last 20 s
+        self.exiting = False
+        self.exit_retry = 0.0
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
         if args.bias is not None:           # seed from an earlier calibration
@@ -302,9 +304,11 @@ class Trader:
         if fair is None:
             return None, None, "no fair"
         tleft = b.close_ts - now
-        if tleft < a.stop_before:
-            return None, None, f"last {a.stop_before:.0f}s"
         inv = self.pos.get(b.ticker, 0.0)
+        if tleft < a.taker_before:
+            return None, None, "taker exit window"
+        if tleft < a.stop_before and abs(inv) < 1e-9:
+            return None, None, f"last {a.stop_before:.0f}s"
         center = fair - a.skew * inv
         # DIRECTIONAL PROTECTION: this market trends. Wider when fair is jumping around,
         # and don't buy into a fall / sell into a rise: when fair dropped over the last
@@ -322,21 +326,41 @@ class Trader:
         bid = math.floor((center - edge - a.momentum * max(-trend, 0.0)) / TICK + 1e-9) * TICK
         ask = math.ceil((center + edge + a.momentum * max(trend, 0.0)) / TICK - 1e-9) * TICK
         self.last_edge, self.last_trend = edge, trend
-        # never cross Kalshi's book (own orders excluded): stay post-only makers
         sb, sa = self.sides["bid"], self.sides["ask"]
         k_bid = self._best_ex(b.yes, sb.price, sb.count, True)
         no_best = self._best_ex(b.no, None if sa.price is None else round(1 - sa.price, 4), sa.count, True)
         k_ask = round(1 - no_best, 4) if no_best is not None else None
-        if k_ask is not None and bid >= k_ask:
-            bid = round(k_ask - TICK, 2)
-        if k_bid is not None and ask <= k_bid:
-            ask = round(k_bid + TICK, 2)
-        bid, ask = round(bid, 2), round(ask, 2)
-        if inv >= a.max_pos or not 0.10 <= bid <= 0.90:
+        # EXITS: the side that closes our position is priced at fair (no edge needed)
+        if inv > 0:
+            ask = min(ask, math.ceil((fair + a.exit_edge) / TICK - 1e-9) * TICK)
+        elif inv < 0:
+            bid = max(bid, math.floor((fair - a.exit_edge) / TICK + 1e-9) * TICK)
+        note = ""
+        if tleft < a.flatten_before:
+            # closing phase: no new risk; work the exit at Kalshi's best price (one tick
+            # inside the spread when there is room), still post-only
+            note = "flattening"
+            if inv > 0 and k_ask is not None:
+                bid, ask = None, (max(k_ask - TICK, (k_bid or 0) + TICK) if k_ask - (k_bid or 0) > TICK + 1e-9
+                                  else k_ask)
+            elif inv < 0 and k_bid is not None:
+                ask, bid = None, (min(k_bid + TICK, (k_ask or 1) - TICK) if (k_ask or 1) - k_bid > TICK + 1e-9
+                                  else k_bid)
+            else:
+                return None, None, "flat: no new positions near close"
+        # never cross Kalshi's book (own orders excluded): stay post-only makers
+        if bid is not None and k_ask is not None and bid >= k_ask:
+            bid = k_ask - TICK
+        if ask is not None and k_bid is not None and ask <= k_bid:
+            ask = k_bid + TICK
+        bid = round(bid, 2) if bid is not None else None
+        ask = round(ask, 2) if ask is not None else None
+        # opening sides only inside 0.10-0.90; a closing side may go 0.01-0.99
+        if bid is not None and (inv >= a.max_pos or not (0.10 if inv >= 0 else 0.01) <= bid <= (0.90 if inv >= 0 else 0.99)):
             bid = None
-        if inv <= -a.max_pos or not 0.10 <= ask <= 0.90:
+        if ask is not None and (inv <= -a.max_pos or not (0.10 if inv <= 0 else 0.01) <= ask <= (0.90 if inv <= 0 else 0.99)):
             ask = None
-        return bid, ask, ""
+        return bid, ask, note
 
     # ---------------------------------------------------------------- orders
     async def _call(self, side, method, path, body=None, query=""):
@@ -445,6 +469,32 @@ class Trader:
             elif abs(price - s.price) > 1e-9 or s.expires - now < a.ttl / 2:
                 asyncio.create_task(self.amend(s, b.ticker, price))
 
+    async def taker_exit(self, b):
+        """Close the whole position now with an immediate-or-cancel order at Kalshi's best price."""
+        self.exiting = True
+        try:
+            await self.cancel_all()
+            pos = self.pos.get(b.ticker, 0.0)
+            if abs(pos) < 1e-9:
+                return
+            side = "ask" if pos > 0 else "bid"          # sell YES we hold / buy back YES we sold
+            price = b.yes_bid() if pos > 0 else b.yes_ask()
+            if price is None:
+                return
+            n = abs(pos)
+            if not self.a.live:
+                self.on_fill(b.ticker, side, price, n, now_s(), "paper-taker")
+                return
+            st, p = await self._call(self.sides[side], "POST", "/portfolio/events/orders", {
+                "ticker": b.ticker, "client_order_id": f"mmx-{uuid.uuid4().hex[:20]}", "side": side,
+                "count": f"{n:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
+                "reduce_only": True, "self_trade_prevention_type": "maker"})
+            print(f"EXIT {b.ticker}: {side} {n:g} @ {price} -> status {st}, filled {p.get('fill_count')}", flush=True)
+            # fills arrive on the private feed; if nothing filled, try again shortly
+        finally:
+            self.exit_retry = now_s() + 1.0
+            self.exiting = False
+
     # ---------------------------------------------------------------- paper fills
     def paper_trade(self, b, msg):
         """Simulated fill: only when a Kalshi trade prints strictly THROUGH our price."""
@@ -506,6 +556,13 @@ class Trader:
                 bid, ask, note = self.target(now, b, fair)
                 want = {"bid": bid, "ask": ask}
                 self.sync(now, b, want)
+            # FINAL EXIT: in the last --taker-before seconds close any position at Kalshi's
+            # price (pays the taker fee) instead of holding it to resolution. Needs only
+            # Kalshi's live book, so it runs even when one of our feeds is stale.
+            if b is not None and b.close_ts - now < a.taker_before and b.close_ts > now + 1 \
+                    and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and now - b.last_recv < 3 \
+                    and not self.exiting and now >= self.exit_retry:
+                asyncio.create_task(self.taker_exit(b))
             self.decisions += 1
             if self.decisions % 2 == 0 or bad:   # log at 10 Hz
                 lead_ages = [now - self.books[k].last_ts for k in LEAD if k in self.books]
@@ -754,7 +811,13 @@ def main():
     ap.add_argument("--trend-secs", type=float, default=2.0)
     ap.add_argument("--edge-vol", type=float, default=2.0,
                     help="edge is at least this x the std dev of 0.5 s fair changes (last 10 s)")
-    ap.add_argument("--stop-before", type=float, default=15, help="no quotes in the last N seconds")
+    ap.add_argument("--stop-before", type=float, default=15, help="no new quotes in the last N seconds")
+    ap.add_argument("--flatten-before", type=float, default=90,
+                    help="from N s before close: no new positions, only work the exit (post-only)")
+    ap.add_argument("--taker-before", type=float, default=20,
+                    help="from N s before close: close any position at Kalshi's price (taker)")
+    ap.add_argument("--exit-edge", type=float, default=0.0,
+                    help="the closing side is quoted this far from fair (0 = at fair)")
     ap.add_argument("--ttl", type=int, default=20, help="orders expire on Kalshi after N s unless refreshed")
     ap.add_argument("--warmup", type=float, default=90, help="seconds of data before quoting")
     ap.add_argument("--duration", type=float, default=3600)
