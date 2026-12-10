@@ -17,11 +17,28 @@ from .constituents import constituents
 from .feeds import FEEDS
 
 
+_prev = {}
+
+
+def rates(books, now):
+    """updates/sec per book since the previous frame (smoothed)."""
+    out = {}
+    for k, b in books.items():
+        t0, n0, r0 = _prev.get(k, (now, b.updates, 0.0))
+        dt = now - t0
+        r = (b.updates - n0) / dt if dt > 0 else r0
+        r = 0.7 * r0 + 0.3 * r if k in _prev else r
+        _prev[k] = (now, b.updates, r)
+        out[k] = r
+    return out
+
+
 def render(feeds, books):
     now = time.time()
+    rate = rates(books, now)
     rows = []
     hdr = f"{'exchange':<10} {'pair':<8} {'bid':>12} {'ask':>12} {'spread':>9} {'bps':>6} " \
-          f"{'bid lvls':>8} {'ask lvls':>8} {'msgs':>7} {'age s':>6}  status"
+          f"{'bid lvls':>8} {'ask lvls':>8} {'upd/s':>7} {'age ms':>7}  status"
     rows.append(hdr)
     rows.append("-" * len(hdr))
     for (ex, pair), b in sorted(books.items()):
@@ -35,8 +52,8 @@ def render(feeds, books):
             f"{bb if bb else '-':>12} {ba if ba else '-':>12} "
             f"{f'{spread:.2f}' if spread is not None else '-':>9} "
             f"{f'{bps:.2f}' if bps is not None else '-':>6} "
-            f"{len(b.bids):>8} {len(b.asks):>8} {b.updates:>7} "
-            f"{f'{now - b.last_ts:.1f}' if b.last_ts else '-':>6}  {status}"
+            f"{len(b.bids):>8} {len(b.asks):>8} {rate[(ex, pair)]:>7.1f} "
+            f"{f'{(now - b.last_ts) * 1000:.0f}' if b.last_ts else '-':>7}  {status}"
         )
     # consolidated view across all BTC/USD books
     usd = [b for (ex, p), b in books.items() if p == "BTC/USD" and b.bids and b.asks]
@@ -54,7 +71,7 @@ async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exchanges", nargs="*", help="subset of: " + " ".join(FEEDS))
     ap.add_argument("--eur", action="store_true", help="also stream BTC/EUR where it is a constituent")
-    ap.add_argument("--interval", type=float, default=2.0, help="seconds between screen/file updates")
+    ap.add_argument("--interval", type=float, default=0.1, help="seconds between screen/file updates (default 0.1)")
     ap.add_argument("--jsonl", help="append book snapshots to this JSON-lines file each interval")
     ap.add_argument("--levels", type=int, default=25, help="levels per side written to --jsonl")
     ap.add_argument("--duration", type=float, help="stop after N seconds")
@@ -73,18 +90,27 @@ async def main():
     tasks = [asyncio.create_task(f.run()) for f in feeds.values()]
     out = open(args.jsonl, "a") if args.jsonl else None
     start = time.time()
+    tty = sys.stdout.isatty()
+    if tty and not args.quiet:
+        sys.stdout.write("\033[2J\033[?25l")  # clear once, hide cursor
     try:
         while not args.duration or time.time() - start < args.duration:
             await asyncio.sleep(args.interval)
             if not args.quiet:
-                sys.stdout.write("\033[2J\033[H" if sys.stdout.isatty() else "\n")
-                print(render(feeds, books), flush=True)
+                frame = render(feeds, books)
+                if tty:  # redraw in place: no full-screen clear, so no flicker
+                    sys.stdout.write("\033[H" + frame.replace("\n", "\033[K\n") + "\033[K\033[J")
+                    sys.stdout.flush()
+                else:
+                    print(frame, flush=True)
             if out:
                 for b in books.values():
                     if b.updates:
                         out.write(json.dumps(b.snapshot(args.levels)) + "\n")
                 out.flush()
     finally:
+        if tty and not args.quiet:
+            sys.stdout.write("\033[?25h\n")
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

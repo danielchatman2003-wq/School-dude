@@ -33,7 +33,7 @@ Options:
 
 - `--eur`: also stream BTC/EUR (the BTCEUR_RTI venues).
 - `--exchanges kraken coinbase`: only some venues.
-- `--jsonl books.jsonl --levels 25`: append a snapshot of every book (top N levels per side) each `--interval` seconds.
+- `--jsonl books.jsonl --levels 25`: append a snapshot of every book (top N levels per side) each `--interval` seconds (default 0.1 s; also the screen refresh rate).
 - `--duration 60`: stop after 60 s.
 - `--quiet`: don't print the table.
 
