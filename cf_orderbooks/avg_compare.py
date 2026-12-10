@@ -6,11 +6,13 @@ rounded to 2 decimals. The same number becomes the next market's strike.
 
 This streams every book we have and builds several candidate per-second prices:
 
+  our_rti        OUR OWN index: the CF methodology run on every book (our_index.py)
+  our_rti_cal    the same, continuously calibrated to Kalshi's published averages
   cf_brti        our replica of BRTI (the 7 CF constituent books, CF methodology)
   cf_median      median mid of the 7 CF constituent books
   all_median     median mid of EVERY book (CF + Binance, Bybit, OKX, Bitget, Deribit,
                  Coinbase US perp, Kalshi perp, Hyperliquid), each corrected by its
-                 running premium/discount to cf_brti (USDT pairs and perps don't trade at
+                 running premium/discount to cf_median (USDT pairs and perps don't trade at
                  the BRTI level)
   all_mean       trimmed mean of the same corrected mids
   all_vw         the corrected mids weighted by each book's 1-minute traded dollars
@@ -41,12 +43,13 @@ from .constituents import constituents
 from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
 from .feeds_extra import EXTRA_VENUES
 from .kalshi import REST, SERIES, UA, perp_venues
+from .our_index import OurIndex
 
 TICK = 0.2
 BASIS_TAU = 60.0
 FAST = [("kalshi_perp", "BTC-PERP"), ("binance", "BTCUSDT-PERP"), ("binance", "BTC/USDT"),
         ("bybit", "BTCUSDT-PERP"), ("bybit", "BTC/USDT"), ("coinbase", "BTC/USD"), ("okx", "BTCUSDT-PERP")]
-NAMES = ["cf_brti", "cf_median", "all_median", "all_mean", "all_vw", "fast"]
+NAMES = ["our_rti", "our_rti_cal", "cf_brti", "cf_median", "all_median", "all_mean", "all_vw", "fast"]
 
 
 def get(path, params=None):
@@ -56,8 +59,8 @@ def get(path, params=None):
 
 
 class Estimators:
-    def __init__(self, books, cf_keys, rep):
-        self.books, self.cf_keys, self.rep = books, set(cf_keys), rep
+    def __init__(self, books, cf_keys, rep, idx):
+        self.books, self.cf_keys, self.rep, self.idx = books, set(cf_keys), rep, idx
         self.basis = {}
         self.ticks = {n: {} for n in NAMES}   # name -> second -> [values in that second]
 
@@ -75,6 +78,10 @@ class Estimators:
         if ref is None:
             return
         mids = self._mids(now)
+        cf = [mids[k] for k in self.cf_keys if k in mids]
+        if not cf:
+            return
+        ref = statistics.median(cf)   # anchor premiums to the CF median, not our replica
         a = 1 - math.exp(-TICK / BASIS_TAU)
         adj = {}
         for k, m in mids.items():
@@ -84,10 +91,10 @@ class Estimators:
                 continue
             self.basis[k] = d if k not in self.basis else self.basis[k] + a * (d - self.basis[k])
             adj[k] = m - self.basis[k]
-        vals = {"cf_brti": ref}
-        cf = [mids[k] for k in self.cf_keys if k in mids]
-        if cf:
-            vals["cf_median"] = statistics.median(cf)
+        vals = {"cf_brti": self.rep.value, "cf_median": ref}
+        if self.idx.value is not None:
+            vals["our_rti"] = self.idx.value
+            vals["our_rti_cal"] = self.idx.value_cal
         allv = sorted(adj.values())
         if allv:
             vals["all_median"] = statistics.median(allv)
@@ -102,7 +109,8 @@ class Estimators:
             vals["fast"] = statistics.median(fv)
         sec = int(now)
         for n, v in vals.items():
-            self.ticks[n].setdefault(sec, []).append(v)
+            if v is not None:
+                self.ticks[n].setdefault(sec, []).append(v)
 
     def per_second(self, name, sec, how):
         xs = self.ticks[name].get(sec)
@@ -130,7 +138,7 @@ async def ticker_loop(est):
             logging.warning("estimator: %r", e)
 
 
-async def poll_series(est, series_pts):
+async def poll_series(est, series_pts, idx):
     seen = set()
     while True:
         await asyncio.sleep(1)
@@ -146,6 +154,7 @@ async def poll_series(est, series_pts):
             if p["t"] not in seen:
                 seen.add(p["t"])
                 series_pts.append((p["t"] // 1000, float(p["v"])))
+                idx.calibrate(p["t"] // 1000, float(p["v"]))
 
 
 def settled_markets(t0, t1):
@@ -191,14 +200,14 @@ def report(est, series_pts, settles):
     if settles:
         lines.append("")
         lines.append("vs Kalshi's OFFICIAL settlement values (rounded to cents):")
-        hdr = "  " + f"{'market':<26} {'official':>10}" + "".join(f" {n:>11}" for n in NAMES)
+        hdr = "  " + f"{'market':<26} {'official':>10}" + "".join(f" {n:>12}" for n in NAMES)
         lines.append(hdr)
         for tk, end, val in settles:
             row = f"  {tk:<26} {val:>10.2f}"
             for n in NAMES:
                 w, h = best_var.get(n, ("incl", "first"))
                 a = est.avg60(n, end, w, h)
-                row += f" {round(a, 2) - val:>+11.2f}" if a is not None else f" {'-':>11}"
+                row += f" {round(a, 2) - val:>+12.2f}" if a is not None else f" {'-':>12}"
             lines.append(row)
         lines.append("  (columns = our average minus the official value)")
     return "\n".join(lines)
@@ -213,12 +222,14 @@ async def amain(args):
     feeds += [cls(None, books) for classes in venues.values() for cls in classes]
     cf_map = {(f.name, p): f for f in cf for p in f.pairs.values()}
     rep = BRTIReplica(books, list(cons), cf_map)
-    est = Estimators(books, [(ex, "BTC/USD") for ex in cons], rep)
+    idx = OurIndex(books, list(cons))
+    est = Estimators(books, [(ex, "BTC/USD") for ex in cons], rep, idx)
     series_pts = []
     t0 = time.time()
     tasks = [asyncio.create_task(f.run()) for f in feeds]
-    tasks += [asyncio.create_task(rep.run()), asyncio.create_task(ticker_loop(est)),
-              asyncio.create_task(poll_series(est, series_pts))]
+    tasks += [asyncio.create_task(rep.run()), asyncio.create_task(idx.run()),
+              asyncio.create_task(ticker_loop(est)),
+              asyncio.create_task(poll_series(est, series_pts, idx))]
     next_print = t0 + args.every
     while time.time() - t0 < args.duration:
         await asyncio.sleep(1)
