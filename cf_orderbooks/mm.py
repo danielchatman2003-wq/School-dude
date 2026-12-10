@@ -220,7 +220,7 @@ class Trader:
         self.held = {}          # ticker -> (opened_ts, entry price)
         self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
         self.brti_hist = deque(maxlen=600)  # (ts, our BRTI) every 50 ms, last 30 s
-        self.venue_hist = {k: deque(maxlen=600) for k in LEAD}   # (ts, mid) per lead exchange
+        self.venue_hist = {}    # (ts, mid) per exchange book - ALL of our exchanges
         self.sigma_hist = deque(maxlen=900)  # sigma1s once a second, last 15 min
         self.entering = False
         self.next_entry = 0.0
@@ -560,22 +560,28 @@ class Trader:
         # HIGH VOL: volatility right now well above its usual level (last 15 min median)
         base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else None
         vol_ratio = sig / base if base else 0.0
-        # OUR EXCHANGES AGREE: lead exchanges (Binance, Bybit, Coinbase, OKX, Kalshi perp)
-        # moved the same way by at least half the minimum move over the same window
-        agree, seen = 0, 0
+        # ALL OUR EXCHANGES AGREE: every live book we stream (the 7 CF exchanges, Binance,
+        # Bybit, OKX, Bitget, Deribit, Hyperliquid, Coinbase perp, Kalshi perp, ...) must
+        # mostly have moved the same way by at least half the minimum move
+        agree, seen, against = 0, 0, []
         for k, dq in self.venue_hist.items():
+            if not dq or now - dq[-1][0] > 2:
+                continue
             old = next((m for t, m in reversed(dq) if now - t >= a.scalp_window), None)
-            if old is None or not dq or now - dq[-1][0] > 1:
+            if old is None:
                 continue
             seen += 1
             if (dq[-1][1] - old) * d >= a.scalp_min_move / 2:
                 agree += 1
+            else:
+                against.append(k[0])
+        self.last_against = against
         self.last_signal += (f"  | build {build:+.2f}$/{a.scalp_build:g}s  vol x{vol_ratio:.2f}"
                              f"  exchanges agree {agree}/{seen}")
         if spread is None or spread > 0.01 + 1e-9:
             return 0
         if abs(move) < a.scalp_min_move or build * d < max(abs(move), a.scalp_min_move * 1.5) \
-                or vol_ratio < a.scalp_vol_mult or agree < a.scalp_agree:
+                or vol_ratio < a.scalp_vol_mult or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         if abs(move) >= need and share >= a.scalp_consistency and (p_now - p_last) * d > 0 \
                 and avg_move * d > 0:
@@ -840,12 +846,11 @@ class Trader:
                 self.px_hist.append((now, self.fast.value))
             if self.rep.value is not None:
                 self.brti_hist.append((now, self.rep.value))
-            for k, dq in self.venue_hist.items():
-                bk_ = self.books.get(k)
-                if bk_ is not None and now - bk_.last_ts < 1:
+            for k, bk_ in list(self.books.items()):
+                if bk_ is not None and now - bk_.last_ts < 2:
                     bb, ba = bk_.best_bid(), bk_.best_ask()
-                    if bb is not None and ba is not None:
-                        dq.append((now, (bb + ba) / 2))
+                    if bb is not None and ba is not None and bb < ba:
+                        self.venue_hist.setdefault(k, deque(maxlen=600)).append((now, (bb + ba) / 2))
             if self.sigma.value and (not self.sigma_hist or now - self.sigma_hist[-1][0] >= 1):
                 self.sigma_hist.append((now, self.sigma.value))
             if b is not self.market:
@@ -1174,8 +1179,8 @@ def main():
                     help="the move must have built over this many seconds (same way, bigger)")
     ap.add_argument("--scalp-vol-mult", type=float, default=1.3,
                     help="volatility now must be this many times its 15-min median")
-    ap.add_argument("--scalp-agree", type=int, default=5,
-                    help="how many of the 7 lead exchanges must move the same way")
+    ap.add_argument("--scalp-agree", type=float, default=0.8,
+                    help="share of ALL our live exchange books that must move the same way")
     ap.add_argument("--scalp-tp", type=float, default=0.02, help="resting sell this far above entry")
     ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
     ap.add_argument("--scalp-entry-ttl", type=float, default=3.0,
