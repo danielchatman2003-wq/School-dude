@@ -152,8 +152,10 @@ class KalshiFeed:
     async def _roller(self, ws):
         """Add the next market before the current one closes; drop closed ones."""
         while True:
-            await asyncio.sleep(5)
-            if self.current and time.time() >= self.current.close_ts - 1:
+            await asyncio.sleep(2)
+            # re-pick when the current market is closing, or when none was open at the
+            # last look (the next market opens exactly when the previous one closes)
+            if self.current is None or time.time() >= self.current.close_ts - 1:
                 tickers = await self._pick_markets()
                 new = [t for t in tickers if t not in self.subscribed]
                 if new:

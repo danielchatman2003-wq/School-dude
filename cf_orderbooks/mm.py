@@ -644,6 +644,21 @@ def _status_line(tr):
     if True:
         b, now = tr.market or tr.kfeed.current, now_s()
         fair = tr.fair(b, now) if b and not tr.guard_fail else None
+        # the model's pieces: distance to strike, vol over the time left, probability
+        off = tr.offset or 0.0
+        sig = tr.sigma.value if tr.sigma else None
+        if b and b.strike is not None and tr.fast.value is not None and sig:
+            t_rem = b.close_ts - now
+            dist = tr.fast.value - off - b.strike
+            if t_rem > 60:
+                sd = sig * math.sqrt(max(t_rem - 39.5, 1e-9))
+            else:
+                n = max(60 - sum(1 for s_ in range(int(b.close_ts) - 59, min(int(now), int(b.close_ts)) + 1)
+                                 if s_ in tr.rep.per_second), 1)
+                sd = sig * math.sqrt((n + 1) * (2 * n + 1) / (6 * n))
+            print(f"   MODEL  price {tr.fast.value - off:,.2f}  strike {b.strike:,.2f}  distance {dist:+.2f}  "
+                  f"sigma1s ${sig:.2f}  sd to close ${sd:.2f}  Z {dist / sd:+.2f}  "
+                  f"P(YES) {fair * 100 if fair is not None else float('nan'):.1f}%", flush=True)
         ms = statistics.median(tr.order_ms) if tr.order_ms else None
         s = tr.sides
         print(f"{time.strftime('%H:%M:%S', time.gmtime())} {'LIVE' if tr.a.live else 'PAPER'} "
