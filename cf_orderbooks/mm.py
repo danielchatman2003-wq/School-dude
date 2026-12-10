@@ -199,6 +199,7 @@ class Trader:
         self.sigma = sigma
         self.rest, self.kfeed, self.rep, self.fast, self.rv = rest, kfeed, rep, fast, rv
         self.books, self.cf_keys = books, cf_keys
+        self.ctx = None         # MarketContext (1m/5m/15m candles, VWAP, books, flow, Kalshi L2)
         self.sides = {"bid": Side("bid"), "ask": Side("ask")}
         self.market = None
         self.pos = {}           # ticker -> net YES contracts
@@ -585,7 +586,11 @@ class Trader:
             self.last_signal = f"CHOP in the last {a.chop_wait:.0f}s - not trading  " + self.last_signal
             return 0
         if er < a.scalp_er or abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
-                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen or cd != d:
+                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
+            return 0
+        ok, why = self.context_ok(d, p_now, b)
+        self.last_signal += f"\n          CONTEXT {'OK' if ok else 'blocked: ' + why}"
+        if not ok:
             return 0
         price = k_bid if d > 0 else k_ask
         return d if 0.05 <= price <= 0.95 else 0
@@ -631,6 +636,57 @@ class Trader:
         state = "HH/HL" if up else ("LH/LL" if dn else "no structure")
         return 0, f"{state} {desc} now {p % 1000:.0f}"
 
+    def context_ok(self, d, price, b):
+        """The approved context rules (d = +1 bullish scalp, -1 bearish). Returns (ok, reason)."""
+        s = getattr(self.ctx, "last", None) if self.ctx else None
+        if not s or time.time() - s.get("_ts", 0) > 3:
+            return False, "context not ready"
+        m1, m5, m15, e, vt, fl, k = s["1m"], s["5m"], s["15m"], s["ema"], s["vt"], s["liq"], s["kalshi"]
+        if not (m1["ok"] and m5["ok"] and m15["ok"] and e["ok"]):
+            return False, "candle history not ready"
+        atr = s["vol"]["atr_1m"] or 0.0
+        # 1. 15m context: room to the next level (>= 1 ATR) or just broke through it; no fresh rejection
+        if d > 0:
+            if m15["to_res"] is not None and m15["to_res"] < atr and m15["breakout"] != "up":
+                return False, f"15m resistance {m15['resistance']:,.0f} only {m15['to_res']:.0f} away"
+            if any(x[0] == "resistance" for x in m15["rejection"]):
+                return False, "15m rejection at resistance"
+        else:
+            if m15["to_sup"] is not None and m15["to_sup"] < atr and m15["breakout"] != "down":
+                return False, f"15m support {m15['support']:,.0f} only {m15['to_sup']:.0f} away"
+            if any(x[0] == "support" for x in m15["rejection"]):
+                return False, "15m rejection at support"
+        # 2. 5m trend, and the 1m direction agrees
+        if m5["trend"] != d:
+            return False, f"5m is {m5['label']}"
+        if m1["dir"] != d:
+            return False, "1m candle against the 5m trend"
+        # 3. 1m trigger: strong body, no long opposing wick, 2+ in a row, momentum not slowing
+        if not m1["strong"]:
+            return False, f"1m body weak ({m1['body']:.0%}, opposing wick {m1['opposing_wick']:.0%})"
+        if m1["long_opposing_wick"]:
+            return False, "1m long opposing wick"
+        if m1["consecutive"] < 2:
+            return False, "only 1 consecutive 1m candle"
+        if m1["slowing"]:
+            return False, "1m momentum slowing"
+        # 4. averages: BRTI beyond VWAP and TWAP, EMA9 vs EMA21 our way
+        if vt["vwap"] is None or (price - vt["vwap"]) * d <= 0:
+            return False, "BRTI on the wrong side of VWAP"
+        if vt["twap"] is None or (price - vt["twap"]) * d <= 0:
+            return False, "BRTI on the wrong side of TWAP"
+        if e["trend"] != d:
+            return False, "EMA9/EMA21 against us"
+        # 5. all exchanges: taker flow and book imbalance our way
+        if s["flow"]["cvd_btc"] * d <= 0:
+            return False, f"order flow against us (CVD {s['flow']['cvd_btc']:+.1f} BTC)"
+        if fl["imbalance"].get(0.002, 0.0) * d <= 0:
+            return False, f"exchange books lean against us ({fl['imbalance'].get(0.002, 0.0):+.2f})"
+        # 6. Kalshi book not heavily against us
+        if k["ok"] and k["imbalance"] * d < -0.5:
+            return False, f"Kalshi book heavily against us ({k['imbalance']:+.2f})"
+        return True, ""
+
     def scalp_target_c(self):
         """1 cent normally, 2 cents when volatility is high."""
         return 2 if getattr(self, "last_vol_ratio", 1.0) >= self.a.scalp_vol_hi else 1
@@ -671,11 +727,12 @@ class Trader:
         hs, inv = self.held.get(b.ticker), self.pos.get(b.ticker, 0.0)
         if not hs:
             return False
+        stop = self.a.scalp_stop
         if inv > 0:
             p = b.yes_bid()
-            return p is not None and p - self.taker_fee(p) >= hs[1]
+            return p is not None and p >= hs[1] - stop
         p = b.yes_ask()
-        return p is not None and p + self.taker_fee(p) <= hs[1]
+        return p is not None and p <= hs[1] + stop
 
     def hold_breach(self, now, b, fair):
         """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
@@ -694,14 +751,32 @@ class Trader:
                     print(f"SCALP move reversed (BRTI gave back ${give_back:.2f}): sell moved to the entry price",
                           flush=True)
             self.scalp_signal(now, b)           # keep reading the market while we hold
-            done, _ = self.candles(now)
-            if done and p_now is not None and not self.scalp_scratch:
-                mid = done[-1][4]
-                dd = self.scalp_dir or (1 if inv > 0 else -1)
-                if (p_now - mid) * dd < 0:
+            # 1m exits: forming candle shows a long opposing wick, momentum slowing, or the
+            # last 1m structure broke (price back through the last 1m candle's midpoint)
+            cs = getattr(self.ctx, "last", None) if self.ctx else None
+            dd = self.scalp_dir or (1 if inv > 0 else -1)
+            if cs and cs["1m"]["ok"] and p_now is not None and not self.scalp_scratch:
+                why = None
+                fc = cs["1m"].get("forming")
+                if fc and fc["h"] > fc["l"]:
+                    rng = fc["h"] - fc["l"]
+                    opp = (fc["h"] - max(fc["o"], fc["c"])) / rng if dd > 0 else (min(fc["o"], fc["c"]) - fc["l"]) / rng
+                    if opp >= 0.4 and rng >= 0.5 * (cs["vol"]["atr_1m"] or 0):
+                        why = f"long opposing wick on the 1m candle ({opp:.0%})"
+                if cs["1m"]["slowing"]:
+                    why = why or "1m momentum slowing"
+                lm = cs["1m"]["last"]
+                if (p_now - (lm["h"] + lm["l"]) / 2) * dd < 0:
+                    why = why or "price back through the last 1m candle's midpoint"
+                if why:
                     self.scalp_scratch = True
-                    print(f"SCALP candle structure broke (BRTI {p_now:,.2f} through last candle mid {mid:,.2f}):"
-                          f" sell moved to the entry price", flush=True)
+                    print(f"SCALP {why}: sell moved to the entry price", flush=True)
+            # 3c STOP: Kalshi's price is 3 cents (or more) against our entry -> sell now
+            kb, ka = b.yes_bid(), b.yes_ask()
+            if inv > 0 and kb is not None and kb <= entry - self.a.scalp_stop + 1e-9:
+                return f"3c stop: bid {kb:.2f} vs entry {entry:.2f}"
+            if inv < 0 and ka is not None and ka >= entry + self.a.scalp_stop - 1e-9:
+                return f"3c stop: ask {ka:.2f} vs entry {entry:.2f}"
             if self.last_signal.startswith("CHOP") and not self.scalp_scratch:
                 self.scalp_scratch = True
                 print("SCALP window turned choppy: sell moved to the entry price", flush=True)
@@ -1160,6 +1235,10 @@ async def amain(args):
     kfeed = KalshiFeed(auth, "shared", lambda *e: tr and tr.on_kalshi(*e))
     sigma = Sigma1s()
     tr = Trader(args, rest, kfeed, rep, fast, rv, books, [(ex, "BTC/USD") for ex in cons], sigma)
+    from .context import MarketContext
+    ctx = MarketContext(books, rep, sigma)
+    tr.ctx = ctx
+    await asyncio.to_thread(ctx.seed_history)
 
     async def vol_sampler():
         last = None
@@ -1169,6 +1248,14 @@ async def amain(args):
                 last = int(time.time())
                 rv.add(time.time(), rep.value)
                 sigma.update(rep.value)
+                b_ = kfeed.current
+                try:
+                    ctx.tick(time.time(), rep.value, (b_.close_ts - 900) if b_ else None)
+                    snap = ctx.snapshot(time.time(), rep.value, b_)
+                    snap["_ts"] = time.time()
+                    ctx.last = snap
+                except Exception as e:  # noqa: BLE001
+                    print("context error:", repr(e), flush=True)
 
     tasks = [asyncio.create_task(f.run()) for f in feeds]
     tasks += [asyncio.create_task(rep.run()), asyncio.create_task(kfeed.run()),
@@ -1226,6 +1313,8 @@ def main():
                     help="close by taking Kalshi's price when it beats fair by fee + this")
     ap.add_argument("--strategy", choices=["mm", "scalp"], default="mm",
                     help="mm = market making; scalp = momentum micro-scalps")
+    ap.add_argument("--scalp-stop", type=float, default=0.03,
+                    help="sell at Kalshi's price when it is this far against our entry")
     ap.add_argument("--candle-secs", type=float, default=10.0, help="BRTI candle length in seconds")
     ap.add_argument("--candle-count", type=int, default=3,
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
