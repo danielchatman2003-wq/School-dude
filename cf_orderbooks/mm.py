@@ -217,6 +217,7 @@ class Trader:
         self.fair_hist = deque(maxlen=400)   # (ts, fair) every 50 ms, last 20 s
         self.exiting = False
         self.exit_retry = 0.0
+        self.held = {}          # ticker -> (opened_ts, entry price)
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
         if args.bias is not None:           # seed from an earlier calibration
@@ -281,7 +282,13 @@ class Trader:
 
     def on_fill(self, ticker, book_side, price, count, ts, source):
         sgn = 1 if book_side == "bid" else -1
-        self.pos[ticker] = self.pos.get(ticker, 0.0) + sgn * count
+        before = self.pos.get(ticker, 0.0)
+        self.pos[ticker] = before + sgn * count
+        # holding clock: starts when a position opens (or flips), cleared when flat
+        if abs(self.pos[ticker]) < 1e-9:
+            self.held.pop(ticker, None)
+        elif abs(before) < 1e-9 or (before > 0) != (self.pos[ticker] > 0):
+            self.held[ticker] = (now_s(), price)
         self.cash[ticker] = self.cash.get(ticker, 0.0) - sgn * price * count
         self.fills += 1
         self.write({"src": "fill", "mode": source, "ticker": ticker, "side": book_side,
@@ -402,7 +409,17 @@ class Trader:
             if k_bid is not None and k_bid + TICK < bid:
                 bid = max(k_bid + TICK, math.floor((fair - unc) / TICK + 1e-9) * TICK)
         note = ""
-        if tleft < a.flatten_before:
+        # NEVER HOLD LONG: after --hold-soft seconds the closing order jumps to the front of
+        # Kalshi's book (one tick better than the best, or at the best when the spread is 1c)
+        hs = self.held.get(b.ticker)
+        if hs and abs(inv) > 1e-9 and now - hs[0] > a.hold_soft and k_bid is not None and k_ask is not None:
+            note = "flattening"
+            room = k_ask - k_bid > TICK + 1e-9
+            if inv > 0:
+                bid, ask = None, (k_ask - TICK if room else k_ask)
+            else:
+                ask, bid = None, (k_bid + TICK if room else k_bid)
+        elif tleft < a.flatten_before:
             note = "flattening"
             if inv > 0 and k_ask is not None:
                 bid, ask = None, (max(k_ask - TICK, (k_bid or 0) + TICK) if k_ask - (k_bid or 0) > TICK + 1e-9
@@ -436,6 +453,17 @@ class Trader:
         if ask is not None and (inv <= -a.max_pos or not (0.10 if inv <= 0 else 0.01) <= ask <= (0.90 if inv <= 0 else 0.99)):
             ask = None
         return bid, ask, note
+
+    def hold_breach(self, now, b, fair):
+        """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
+        opened, entry = self.held[b.ticker]
+        inv = self.pos.get(b.ticker, 0.0)
+        if now - opened > self.a.hold_max:
+            return f"held {now - opened:.0f}s > {self.a.hold_max:.0f}s"
+        if fair is not None and (inv > 0 and fair < entry - self.a.stop_loss
+                                 or inv < 0 and fair > entry + self.a.stop_loss):
+            return f"fair {fair:.3f} moved against entry {entry:.3f}"
+        return None
 
     def take_exit(self, now, b, fair):
         """Close a position against Kalshi's book when its price beats our fair value by more
@@ -656,6 +684,10 @@ class Trader:
                     and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and now - b.last_recv < 3 \
                     and not self.exiting and now >= self.exit_retry:
                 asyncio.create_task(self.taker_exit(b, "close"))
+            elif b is not None and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and b.ticker in self.held \
+                    and now - b.last_recv < 3 and not self.exiting and now >= self.exit_retry \
+                    and self.hold_breach(now, b, fair):
+                asyncio.create_task(self.taker_exit(b, self.hold_breach(now, b, fair)))
             elif b is not None and not self.guard_fail and a.take_exits \
                     and self.take_exit(now, b, fair) is not None:
                 asyncio.create_task(self.taker_exit(b, "kalshi pays above fair"))
@@ -874,6 +906,8 @@ async def amain(args):
         if q and mp.get("ticker", "").startswith("KXBTC15M"):
             tr.pos[mp["ticker"]] = q
             tr.cash[mp["ticker"]] = -float(mp.get("market_exposure_dollars") or 0) * (1 if q > 0 else -1)
+            entry = abs(float(mp.get("market_exposure_dollars") or 0)) / abs(q)
+            tr.held[mp["ticker"]] = (now_s(), entry if q > 0 else 1 - entry)
             print(f"existing position {mp['ticker']}: {q:+.2f}", flush=True)
     await asyncio.sleep(args.warmup)
     main = asyncio.create_task(tr.run())
@@ -909,6 +943,12 @@ def main():
                     help="part of the taker fee charged to each opening quote (chance of a taker exit)")
     ap.add_argument("--take-edge", type=float, default=0.01,
                     help="close by taking Kalshi's price when it beats fair by fee + this")
+    ap.add_argument("--hold-soft", type=float, default=8,
+                    help="after N s holding, the closing order goes to the front of Kalshi's book")
+    ap.add_argument("--hold-max", type=float, default=20,
+                    help="after N s holding, close at Kalshi's price (taker) - never hold long")
+    ap.add_argument("--stop-loss", type=float, default=0.05,
+                    help="close at Kalshi's price if fair moves this far against our entry")
     ap.add_argument("--thin-depth", type=float, default=200,
                     help="contracts in Kalshi's top 3 levels below which the book counts as thin")
     ap.add_argument("--thin-floor", type=float, default=0.3, help="smallest edge multiplier in a thin book")
