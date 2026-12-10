@@ -547,10 +547,16 @@ class Trader:
             self.last_signal = f"60-RTI average not full yet ({n_now}/60 seconds)"
             return 0
         avg_move = (avg_now - avg_then) if avg_now is not None and avg_then is not None else 0.0
+        # 60-RTI DIRECTION: how the 60-second average itself moved over the build window,
+        # and how far BRTI now sits beyond that average (price leading its average = momentum)
+        avg_b, n_b = self.rep.avg60(sec - int(a.scalp_build))
+        avg_trend = (avg_now - avg_b) if avg_b is not None and n_b >= 60 else 0.0
+        lead = p_now - avg_now
         k_bid, k_ask = b.yes_bid(), b.yes_ask()
         spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
         self.last_signal = (f"BRTI {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  same-way steps {share:.0%}"
                             f"  last 0.5s {p_now - p_last:+.2f}  60-RTI avg {avg_now:,.2f} ({n_now}) moved {avg_move:+.2f}"
+                            f" / {avg_trend:+.2f} over {a.scalp_build:g}s  BRTI vs avg {lead:+.2f}"
                             f" vs strike {avg_now - (self.offset or 0.0) - b.strike:+.2f}"
                             f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
         # MOMENTUM HAS BUILT: a big move in $ (not just big vs a quiet market), and the
@@ -581,7 +587,8 @@ class Trader:
         if spread is None or spread > 0.01 + 1e-9:
             return 0
         if abs(move) < a.scalp_min_move or build * d < max(abs(move), a.scalp_min_move * 1.5) \
-                or vol_ratio < a.scalp_vol_mult or seen < 10 or agree < a.scalp_agree * seen:
+                or vol_ratio < a.scalp_vol_mult or seen < 10 or agree < a.scalp_agree * seen \
+                or avg_trend * d < a.scalp_avg_trend or lead * d < a.scalp_avg_lead:
             return 0
         if abs(move) >= need and share >= a.scalp_consistency and (p_now - p_last) * d > 0 \
                 and avg_move * d > 0:
@@ -1181,6 +1188,10 @@ def main():
                     help="volatility now must be this many times its 15-min median")
     ap.add_argument("--scalp-agree", type=float, default=0.8,
                     help="share of ALL our live exchange books that must move the same way")
+    ap.add_argument("--scalp-avg-trend", type=float, default=2.0,
+                    help="the 60-RTI average must have moved this many $ our way over the build window")
+    ap.add_argument("--scalp-avg-lead", type=float, default=15.0,
+                    help="BRTI must sit this many $ beyond its 60-RTI average in the move's direction")
     ap.add_argument("--scalp-tp", type=float, default=0.02, help="resting sell this far above entry")
     ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
     ap.add_argument("--scalp-entry-ttl", type=float, default=3.0,
