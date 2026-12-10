@@ -220,7 +220,7 @@ class Trader:
         self.exit_retry = 0.0
         self.held = {}          # ticker -> (opened_ts, entry price)
         self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
-        self.brti_hist = deque(maxlen=2400)  # (ts, our BRTI) every 50 ms, last 120 s
+        self.brti_hist = deque(maxlen=4000)  # (ts, our BRTI) every 50 ms, last 200 s
         self.venue_hist = {}    # (ts, mid) per exchange book - ALL of our exchanges
         self.sigma_hist = deque(maxlen=900)  # sigma1s once a second, last 15 min
         self.entering = False
@@ -545,17 +545,31 @@ class Trader:
         if len(pts) < a.scalp_regime / a.chop_step * 0.8:
             self.last_signal = "collecting BRTI history"
             return 0
-        net = pts[-1] - pts[0]
         path = sum(abs(y - x) for x, y in zip(pts, pts[1:])) or 1e-9
-        er = abs(net) / path
+        er = abs(pts[-1] - pts[0]) / path
+        # DIRECTION = price vs the strike as a whole: the trend of (BRTI - price to beat)
+        # over the window so far (up to --trend-window s, at least 60 s): least-squares
+        # slope x length, so one noisy second doesn't decide it
+        tw = min(a.trend_window, max(60.0, now - (b.close_ts - 900)))   # never before the window opened
+        dist = [p - (self.offset or 0.0) - b.strike
+                for t, p in self.brti_hist if now - t <= tw][::20]
+        if len(dist) < 30:
+            self.last_signal = "collecting BRTI history"
+            return 0
+        n_ = len(dist)
+        xm, ym = (n_ - 1) / 2, sum(dist) / n_
+        sxx = sum((i - xm) ** 2 for i in range(n_)) or 1e-9
+        slope = sum((i - xm) * (y - ym) for i, y in enumerate(dist)) / sxx
+        net = slope * (n_ - 1)                     # fitted $ move over the window
         d = 1 if net > 0 else -1
+        dist_now = dist[-1]
         avg_trend = avg_now - avg_b
         lead = p_now - avg_now
         agree, seen = 0, 0
         for k, dq in self.venue_hist.items():
             if not dq or now - dq[-1][0] > 2:
                 continue
-            old = next((m for t, m in reversed(dq) if now - t >= a.scalp_regime), None)
+            old = next((m for t, m in reversed(dq) if now - t >= min(tw, 110)), None)
             if old is None:
                 continue
             seen += 1
@@ -585,14 +599,15 @@ class Trader:
         secs = [p for t, p in self.brti_hist if now - t <= 11][::20]
         moves = [y - x for x, y in zip(secs, secs[1:]) if abs(y - x) > 0.25]
         flips = sum(1 for x, y in zip(moves, moves[1:]) if x * y < 0)
-        chop_now = crosses >= a.chop_cross or flips >= a.chop_flips
+        # flip-flopping only counts as chop when there is no trend vs the strike overall
+        chop_now = crosses >= a.chop_cross or (flips >= a.chop_flips and abs(net) < a.scalp_trend)
         if chop_now:
             self.last_chop = now
         state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
         chop_recent = now - getattr(self, "last_chop", -1e9) < a.chop_wait
         self.last_signal = (f"{state}  strike crosses {crosses}/{a.chop_window:g}s (chop at {a.chop_cross})"
                             f"  1s flips {flips}/{len(moves)} (chop at {a.chop_flips})  candles: {cdesc}"
-                            f"\n          BRTI {net:+.2f}$/{a.scalp_regime:g}s (need {a.scalp_trend:g})  clean {er:.0%}"
+                            f"\n          vs strike {dist_now:+.2f}  trend {net:+.2f}$/{tw:.0f}s (need {a.scalp_trend:g})  clean {er:.0%}"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
@@ -1383,6 +1398,8 @@ def main():
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
+    ap.add_argument("--trend-window", type=float, default=180.0,
+                    help="direction = trend of BRTI vs the strike over this many seconds of the window")
     ap.add_argument("--chop-window", type=float, default=60.0,
                     help="chop: look-back for strike crossings (s)")
     ap.add_argument("--chop-band", type=float, default=2.0,
