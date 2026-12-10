@@ -218,6 +218,12 @@ class Trader:
         self.exiting = False
         self.exit_retry = 0.0
         self.held = {}          # ticker -> (opened_ts, entry price)
+        self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
+        self.k_hist = deque(maxlen=600)     # (ts, Kalshi mid) every 50 ms
+        self.entering = False
+        self.next_entry = 0.0
+        self.scalp_dir = 0      # +1 rode a rise (long YES), -1 rode a fall (short YES)
+        self.last_signal = ""
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
         if args.bias is not None:           # seed from an earlier calibration
@@ -350,6 +356,21 @@ class Trader:
         bk = self.book_info(b)
         k_bid, k_ask = bk["k_bid"], bk["k_ask"]
         self.last_book = bk
+        if a.strategy == "scalp":
+            # SCALP: no resting entry quotes. Holding -> one tight take-profit order only.
+            hs = self.held.get(b.ticker)
+            if abs(inv) < 1e-9 or not hs:
+                return None, None, "scalp: waiting for a clear move"
+            entry = hs[1]
+            if inv > 0:
+                tp = round(entry + a.scalp_tp, 2)
+                if k_bid is not None and tp <= k_bid:
+                    tp = round(k_bid + TICK, 2)
+                return None, (tp if tp <= 0.99 else None), "scalp: take-profit"
+            tp = round(entry - a.scalp_tp, 2)
+            if k_ask is not None and tp >= k_ask:
+                tp = round(k_ask - TICK, 2)
+            return (tp if tp >= 0.01 else None), None, "scalp: take-profit"
         # ---- 1. MODEL UNCERTAINTY from volatility and time left: how much our fair value
         # moves if our price is off by u dollars (replica error + what BTC can move before we
         # can requote). Near the strike and near the close this is large -> quote wider.
@@ -454,10 +475,107 @@ class Trader:
             ask = None
         return bid, ask, note
 
+    # ---------------------------------------------------------------- momentum micro-scalps
+    def _px_ago(self, now, secs):
+        for t, p in reversed(self.px_hist):
+            if now - t >= secs:
+                return p
+        return None
+
+    def _fair_ago(self, now, secs):
+        for t, f in reversed(self.fair_hist):
+            if now - t >= secs:
+                return f
+        return None
+
+    def scalp_signal(self, now, b, fair):
+        """+1 = clear move up (buy YES), -1 = clear move down (buy NO), 0 = nothing.
+        Clear = our BTC price moved more than --scalp-k sigma over --scalp-window seconds,
+        the last half of that window kept going the same way, the fair value moved at least
+        --scalp-dfair, there is time left, and Kalshi hasn't caught up yet (our fair is
+        beyond Kalshi's price by the taker fee + --scalp-edge)."""
+        a = self.a
+        tleft = b.close_ts - now
+        sig = self.sigma.value
+        p_now = self.fast.value
+        p_w, p_h = self._px_ago(now, a.scalp_window), self._px_ago(now, a.scalp_window / 2)
+        f_w = self._fair_ago(now, a.scalp_window)
+        if None in (sig, p_now, p_w, p_h, f_w, fair) or tleft < a.scalp_min_time:
+            self.last_signal = "no signal (warming up / too close to the close)"
+            return 0
+        move, recent = p_now - p_w, p_now - p_h
+        need = a.scalp_k * sig * math.sqrt(a.scalp_window)
+        dfair = fair - f_w
+        bk = getattr(self, "last_book", None) or self.book_info(b)
+        k_bid, k_ask = bk["k_bid"], bk["k_ask"]
+        dist = p_now - (self.offset or 0.0) - b.strike
+        self.last_signal = (f"move {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  last half {recent:+.2f}"
+                            f"  dfair {dfair * 100:+.1f}c  {'toward' if dist * move < 0 else 'away from'} strike")
+        if k_bid is None or k_ask is None:
+            return 0
+        # Kalshi hasn't caught up: over the same window our fair moved more than Kalshi's
+        # mid did by the taker fee + spread cost + --scalp-edge (a change, so a constant gap
+        # between our level and Kalshi's doesn't bias it to one side)
+        k_w = None
+        for t, m in reversed(self.k_hist):
+            if now - t >= a.scalp_window:
+                k_w = m
+                break
+        if k_w is None:
+            return 0
+        dk = (k_bid + k_ask) / 2 - k_w
+        lag = dfair - dk
+        half_spread = (k_ask - k_bid) / 2
+        self.last_signal += f"  kalshi moved {dk * 100:+.1f}c  lag {lag * 100:+.1f}c"
+        if move > need and recent > 0 and dfair >= a.scalp_dfair and k_ask <= 0.90 \
+                and lag >= self.taker_fee(k_ask) + half_spread + a.scalp_edge:
+            return 1
+        if move < -need and recent < 0 and -dfair >= a.scalp_dfair and k_bid >= 0.10 \
+                and -lag >= self.taker_fee(k_bid) + half_spread + a.scalp_edge:
+            return -1
+        return 0
+
+    def scalp_stalled(self, now):
+        """The move has stopped: over the last --scalp-stall seconds our price did not keep
+        going our way."""
+        p_now, p_s = self.fast.value, self._px_ago(now, self.a.scalp_stall)
+        if p_now is None or p_s is None or not self.scalp_dir:
+            return False
+        return (p_now - p_s) * self.scalp_dir <= 0
+
+    async def taker_entry(self, b, direction, why):
+        """Enter now: buy YES at Kalshi's ask (direction +1) or sell YES at its bid (-1)."""
+        self.entering = True
+        try:
+            await self.cancel_all()
+            side = "bid" if direction > 0 else "ask"
+            price = b.yes_ask() if direction > 0 else b.yes_bid()
+            if price is None:
+                return
+            self.scalp_dir = direction
+            n = self.a.size
+            if not self.a.live:
+                self.on_fill(b.ticker, side, price, n, now_s(), "paper-taker")
+                return
+            st, p = await self._call(self.sides[side], "POST", "/portfolio/events/orders", {
+                "ticker": b.ticker, "client_order_id": f"mms-{uuid.uuid4().hex[:20]}", "side": side,
+                "count": f"{n:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
+                "self_trade_prevention_type": "maker"})
+            print(f"SCALP IN ({why}) {b.ticker}: {'buy YES' if direction > 0 else 'buy NO (sell YES)'} "
+                  f"{n:g} @ {price} -> status {st}, filled {p.get('fill_count')}", flush=True)
+        finally:
+            self.next_entry = now_s() + self.a.scalp_cooldown
+            self.entering = False
+
     def hold_breach(self, now, b, fair):
         """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
         opened, entry = self.held[b.ticker]
         inv = self.pos.get(b.ticker, 0.0)
+        if self.a.strategy == "scalp":
+            if now - opened > self.a.scalp_grace and self.scalp_stalled(now):
+                return f"move stalled ({self.a.scalp_stall:g}s)"
+            if b.close_ts - now < self.a.scalp_min_time / 2:
+                return "scalp: too close to the close"
         if now - opened > self.a.hold_max:
             return f"held {now - opened:.0f}s > {self.a.hold_max:.0f}s"
         if fair is not None and (inv > 0 and fair < entry - self.a.stop_loss
@@ -644,6 +762,10 @@ class Trader:
             b = self.kfeed.current
             if self.rep.value is not None:
                 self.fast.update(self.rep.value, now)
+            if self.fast.value:
+                self.px_hist.append((now, self.fast.value))
+            if b is not None and b.yes_bid() is not None and b.yes_ask() is not None:
+                self.k_hist.append((now, (b.yes_bid() + b.yes_ask()) / 2))
             if b is not self.market:
                 self.fair_hist.clear()
                 if self.market is not None:
@@ -688,6 +810,12 @@ class Trader:
                     and now - b.last_recv < 3 and not self.exiting and now >= self.exit_retry \
                     and self.hold_breach(now, b, fair):
                 asyncio.create_task(self.taker_exit(b, self.hold_breach(now, b, fair)))
+            elif a.strategy == "scalp" and b is not None and not self.guard_fail and fair is not None \
+                    and abs(self.pos.get(b.ticker, 0.0)) < 1e-9 and not self.entering and not self.exiting \
+                    and now >= self.next_entry and now >= self.exit_retry:
+                d = self.scalp_signal(now, b, fair)
+                if d:
+                    asyncio.create_task(self.taker_entry(b, d, self.last_signal))
             elif b is not None and not self.guard_fail and a.take_exits \
                     and self.take_exit(now, b, fair) is not None:
                 asyncio.create_task(self.taker_exit(b, "kalshi pays above fair"))
@@ -844,6 +972,8 @@ def _status_line(tr):
             print(f"   MODEL  price {tr.fast.value - off:,.2f}  strike {b.strike:,.2f}  distance {dist:+.2f}  "
                   f"sigma1s ${sig:.2f}  sd to close ${sd:.2f}  Z {dist / sd:+.2f}  "
                   f"P(YES) {fair * 100 if fair is not None else float('nan'):.1f}%", flush=True)
+        if tr.a.strategy == "scalp" and tr.last_signal:
+            print(f"   SCALP  {tr.last_signal}", flush=True)
         bk = getattr(tr, "last_book", None)
         if bk and bk["k_bid"] is not None and bk["k_ask"] is not None:
             print(f"   QUOTE  edge {getattr(tr, 'last_edge', 0) * 100:.1f}c = fee {getattr(tr, 'last_fee', 0) * 100:.1f}c"
@@ -943,6 +1073,17 @@ def main():
                     help="part of the taker fee charged to each opening quote (chance of a taker exit)")
     ap.add_argument("--take-edge", type=float, default=0.01,
                     help="close by taking Kalshi's price when it beats fair by fee + this")
+    ap.add_argument("--strategy", choices=["mm", "scalp"], default="mm",
+                    help="mm = market making; scalp = momentum micro-scalps")
+    ap.add_argument("--scalp-window", type=float, default=2.0, help="seconds the move is measured over")
+    ap.add_argument("--scalp-k", type=float, default=2.5, help="move must exceed k x sigma1s x sqrt(window)")
+    ap.add_argument("--scalp-dfair", type=float, default=0.03, help="fair value must move at least this much")
+    ap.add_argument("--scalp-edge", type=float, default=0.01, help="fair beyond Kalshi's price by fee + this")
+    ap.add_argument("--scalp-tp", type=float, default=0.03, help="take-profit distance from entry ($)")
+    ap.add_argument("--scalp-stall", type=float, default=1.5, help="exit if no progress over N seconds")
+    ap.add_argument("--scalp-grace", type=float, default=1.0, help="seconds after entry before stall checks")
+    ap.add_argument("--scalp-min-time", type=float, default=120, help="no entries with less time left")
+    ap.add_argument("--scalp-cooldown", type=float, default=3.0, help="seconds between entries")
     ap.add_argument("--hold-soft", type=float, default=8,
                     help="after N s holding, the closing order goes to the front of Kalshi's book")
     ap.add_argument("--hold-max", type=float, default=20,
