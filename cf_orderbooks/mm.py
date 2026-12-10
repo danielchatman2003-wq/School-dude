@@ -384,15 +384,16 @@ class Trader:
             tp_d = self.scalp_target_c() / 100 if now - hs[0] < a.scalp_tp_step else 0.01
             if self.scalp_scratch:
                 tp_d = 0.0      # move died: sell at what we paid - never lower
+            nd = 3 if (entry < 0.10 or entry > 0.90) else 2     # deci-cent grid in the tails
             if inv > 0:
-                tp = round(entry + tp_d, 2)
-                if k_bid is not None and tp <= k_bid:
-                    tp = round(k_bid + TICK, 2)
-                return None, (tp if tp <= 0.99 else None), "scalp: take-profit"
-            tp = round(entry - tp_d, 2)
+                tp = round(entry + tp_d, nd)
+                if k_bid is not None and tp <= k_bid:     # market already pays it: hawk takes it
+                    tp = round(k_bid + 10 ** -nd, nd)
+                return None, min(tp, 0.999), "scalp: take-profit"
+            tp = round(entry - tp_d, nd)
             if k_ask is not None and tp >= k_ask:
-                tp = round(k_ask - TICK, 2)
-            return (tp if tp >= 0.01 else None), None, "scalp: take-profit"
+                tp = round(k_ask - 10 ** -nd, nd)
+            return max(tp, 0.001), None, "scalp: take-profit"
         # ---- 1. MODEL UNCERTAINTY from volatility and time left: how much our fair value
         # moves if our price is off by u dollars (replica error + what BTC can move before we
         # can requote). Near the strike and near the close this is large -> quote wider.
@@ -763,6 +764,20 @@ class Trader:
             return
         entry, stop = hs[1], self.a.scalp_stop
         kb, ka = b.yes_bid(), b.yes_ask()
+        # TAKE PROFIT NOW: if Kalshi already pays our target (the market ran through it),
+        # take it immediately instead of resting an order that can't sit there
+        tp_d = 0.0 if self.scalp_scratch else (
+            self.scalp_target_c() / 100 if now_s() - hs[0] < self.a.scalp_tp_step else 0.01)
+        if inv > 0 and kb is not None and kb >= entry + tp_d - 1e-9 and kb > entry - 1e-9 and tp_d > 0 or \
+                inv > 0 and kb is not None and self.scalp_scratch and kb >= entry - 1e-9:
+            self.exiting = True
+            asyncio.create_task(self.stop_exit(b, "ask", kb, abs(inv), entry, detected, "take profit"))
+            return
+        if inv < 0 and ka is not None and ka <= entry - tp_d + 1e-9 and tp_d > 0 or \
+                inv < 0 and ka is not None and self.scalp_scratch and ka <= entry + 1e-9:
+            self.exiting = True
+            asyncio.create_task(self.stop_exit(b, "bid", ka, abs(inv), entry, detected, "take profit"))
+            return
         if inv > 0 and kb is not None and kb <= entry - stop + 1e-9:
             self.exiting = True
             asyncio.create_task(self.stop_exit(b, "ask", kb, abs(inv), entry, detected))
@@ -770,12 +785,13 @@ class Trader:
             self.exiting = True
             asyncio.create_task(self.stop_exit(b, "bid", ka, abs(inv), entry, detected))
 
-    async def stop_exit(self, b, side, price, n, entry, detected):
+    async def stop_exit(self, b, side, price, n, entry, detected, why="3c stop"):
         """Sell NOW: cancel the take-profit and send the immediate-or-cancel sell at the same
         time (one round trip, not two). The sell may go --stop-slip below Kalshi's price so
         it still fills if the book drops further in the next milliseconds."""
         try:
-            limit = max(price - self.a.stop_slip, 0.01) if side == "ask" else min(price + self.a.stop_slip, 0.99)
+            slip = 0.0 if why == "take profit" else self.a.stop_slip
+            limit = max(price - slip, 0.001) if side == "ask" else min(price + slip, 0.999)
             tp = self.sides["ask" if side == "ask" else "bid"]
             body = {"ticker": b.ticker, "client_order_id": f"mmstop-{uuid.uuid4().hex[:18]}", "side": side,
                     "count": f"{n:.2f}", "price": f"{limit:.4f}", "time_in_force": "immediate_or_cancel",
@@ -786,7 +802,7 @@ class Trader:
                 jobs.append(self.cancel(tp, b.ticker))
             res = await asyncio.gather(*jobs, return_exceptions=True)
             st, p = res[0] if isinstance(res[0], tuple) else (0, {})
-            print(f"EXIT (3c stop) {b.ticker}: entry {entry:.2f}, Kalshi {price:.2f} -> {side} {n:g} limit {limit:.2f}"
+            print(f"EXIT ({why}) {b.ticker}: entry {entry:.3f}, Kalshi {price:.3f} -> {side} {n:g} limit {limit:.3f}"
                   f" | detected->sent {1000 * (sent - detected):.0f} ms, round trip {1000 * (now_s() - sent):.0f} ms"
                   f" | status {st}, filled {p.get('fill_count')}", flush=True)
         finally:
