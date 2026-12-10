@@ -225,3 +225,79 @@ class KalshiFeed:
         b.last_recv = recv
         if self.on_event:
             self.on_event(typ, self, m, recv)
+
+
+# --------------------------------------------------------------------------
+# Kalshi Perps (margin exchange): KXBTCPERP, a BTC perpetual future traded on
+# Kalshi itself. Price is USD per contract of 0.0001 BTC; converted to USD per BTC.
+from .feeds import Feed, Resync  # noqa: E402
+
+PERP_WS_PATH = "/trade-api/ws/v2/margin"
+PERP_WS_URL = "wss://external-api-margin-ws.kalshi.com" + PERP_WS_PATH
+
+
+class KalshiPerp(Feed):
+    """KXBTCPERP order book (every change, seq-checked), trades and ticker."""
+
+    name = "kalshi_perp"
+    url = PERP_WS_URL
+    ping_interval = None  # Kalshi pings us
+    MARKET = "KXBTCPERP"
+    LABEL = "BTC-PERP"
+    CONTRACT = 0.0001  # BTC per contract
+
+    def __init__(self, quotes, books, auth=None):
+        self.auth = auth or KalshiAuth()
+        super().__init__(quotes, books)
+
+    def make_pairs(self):
+        return {self.MARKET: self.LABEL}
+
+    def connect_kwargs(self):
+        return {"additional_headers": self.auth.headers("GET", PERP_WS_PATH)}
+
+    async def subscribe(self, ws):
+        self.seq = None
+        for i, ch in enumerate(("orderbook_delta", "trade", "ticker"), 1):
+            await ws.send(json.dumps({"id": i, "cmd": "subscribe",
+                                      "params": {"channels": [ch], "market_tickers": [self.MARKET]}}))
+
+    async def handle(self, ws, m):
+        t = m.get("type")
+        if t == "error":
+            self.last_error = str(m.get("msg"))[:200]
+            return
+        d = m.get("msg")
+        if not isinstance(d, dict):
+            return
+        k, c = 1 / self.CONTRACT, self.CONTRACT
+        if t == "trade":
+            flags = {"block_trade": True} if d.get("is_block_trade") else {}
+            self.trade(self.LABEL, round(float(d["price"]) * k, 2), float(d["count"]) * c,
+                       "buy" if d["taker_side"] == "bid" else "sell", d["trade_id"], d["ts_ms"] / 1000, **flags)
+            return
+        if t == "ticker":
+            self.ticker = d
+            return
+        b = self.book(self.LABEL)
+        if t == "orderbook_snapshot":
+            self.seq = m["seq"]
+            b.replace(((round(float(p) * k, 2), float(q) * c) for p, q in d.get("bid", [])),
+                      ((round(float(p) * k, 2), float(q) * c) for p, q in d.get("ask", [])),
+                      m.get("sending_ts_ms", 0) / 1000 or None)
+            return
+        if t != "orderbook_delta":
+            return
+        if self.seq is None or m["seq"] != self.seq + 1:
+            raise Resync(f"kalshi perp seq gap {self.seq} -> {m['seq']}")
+        self.seq = m["seq"]
+        b.add_qty("bid" if d["side"] == "bid" else "ask", round(float(d["price"]) * k, 2), float(d["delta"]) * c)
+        b.touch(d["ts_ms"] / 1000)
+
+
+def perp_venues():
+    """{"kalshi_perp": [KalshiPerp]} when Kalshi credentials are configured, else {}."""
+    import os
+    if os.environ.get("KALSHI_API_KEY_ID") and os.environ.get("KALSHI_PRIVATE_KEY_PATH"):
+        return {"kalshi_perp": [KalshiPerp]}
+    return {}

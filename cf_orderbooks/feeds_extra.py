@@ -413,3 +413,8 @@ EXTRA_VENUES = {
     "bybit": [BybitSpot, BybitPerp],
     "deribit": [Deribit],
 }
+
+# more leading venues (OKX, Bitget, Hyperliquid, Coinbase US perp)
+from .feeds_fast import FAST_VENUES  # noqa: E402
+
+EXTRA_VENUES.update(FAST_VENUES)

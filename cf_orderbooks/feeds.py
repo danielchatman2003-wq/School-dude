@@ -99,6 +99,10 @@ class Feed:
     def on_error(self, e):
         """Hook for connection/snapshot errors (e.g. switch endpoint on a geo-block)."""
 
+    def connect_kwargs(self) -> dict:
+        """Extra websockets.connect() arguments (e.g. auth headers)."""
+        return {}
+
     async def _watchdog(self, ws):
         while True:
             await asyncio.sleep(1)
@@ -118,6 +122,7 @@ class Feed:
                     max_size=None,
                     open_timeout=20,
                     close_timeout=1,
+                    **self.connect_kwargs(),
                 ) as ws:
                     for pair in self.pairs.values():
                         self.book(pair).clear()
@@ -130,6 +135,8 @@ class Feed:
                     try:
                         async for raw in ws:
                             self.last_msg = time.monotonic()
+                            if raw == "pong" or raw == b"pong":  # text keepalive replies
+                                continue
                             await self.handle(ws, loads(raw))
                     finally:
                         ka.cancel()
@@ -203,9 +210,13 @@ class Coinbase(Feed):
 
     name = "coinbase"
     url = "wss://advanced-trade-ws.coinbase.com"
+    SIZE_MULT = 1.0  # contract size for futures products (sizes are reported in contracts)
+
+    def products(self) -> dict:
+        return {f"BTC-{q}": f"BTC/{q}" for q in self.quotes}
 
     async def subscribe(self, ws):
-        self.sym = {f"BTC-{q}": f"BTC/{q}" for q in self.quotes}
+        self.sym = self.products()
         self.seq = None
         for channel in ("level2", "market_trades", "heartbeats"):
             await ws.send(json.dumps({
@@ -229,8 +240,8 @@ class Coinbase(Feed):
                 for t in ev["trades"]:
                     # Coinbase reports the MAKER side; flip it to the taker side
                     side = "sell" if t["side"] == "BUY" else "buy"
-                    self.trade(self.sym[t["product_id"]], t["price"], t["size"], side,
-                               t["trade_id"], iso_ts(t["time"]))
+                    self.trade(self.sym[t["product_id"]], t["price"], float(t["size"]) * self.SIZE_MULT,
+                               side, t["trade_id"], iso_ts(t["time"]))
             return
         if m.get("channel") != "l2_data":
             return
@@ -239,10 +250,53 @@ class Coinbase(Feed):
             b = self.book(self.sym[ev["product_id"]])
             if ev["type"] == "snapshot":
                 b.clear()
+            k = self.SIZE_MULT
             for u in ev["updates"]:
                 b.set_level("bid" if u["side"] == "bid" else "ask",
-                            u["price_level"], u["new_quantity"])
+                            u["price_level"], float(u["new_quantity"]) * k)
+            # re-apply a newer real-time best bid/ask from the Exchange ticker
+            ft = FAST_TOP.get((self.name, b.pair))
+            if ft and ts and ft[0] > ts:
+                b.overlay_top("bid", ft[1], ft[2])
+                b.overlay_top("ask", ft[3], ft[4])
             b.touch(ts)
+
+
+# (exchange, pair) -> (exch ts, bid, bid size, ask, ask size) from a real-time top-of-book feed
+FAST_TOP: dict = {}
+
+
+class CoinbaseTicker(Feed):
+    """Coinbase Exchange `ticker` channel: pushed on every match, in real time, with
+    the best bid/ask after it. Laid over the top of the ~50 ms batched level2 book."""
+
+    name = "coinbase"
+    url = "wss://ws-feed.exchange.coinbase.com"
+
+    def make_pairs(self):
+        return {}  # maintains no book of its own
+
+    async def subscribe(self, ws):
+        self.sym = {f"BTC-{q}": f"BTC/{q}" for q in self.quotes}
+        await ws.send(json.dumps({"type": "subscribe", "product_ids": list(self.sym),
+                                  "channels": ["ticker", "heartbeat"]}))
+
+    async def handle(self, ws, m):
+        if m.get("type") != "ticker" or "best_bid" not in m:
+            return
+        pair = self.sym[m["product_id"]]
+        ts = iso_ts(m["time"])
+        top = (ts, float(m["best_bid"]), float(m["best_bid_size"]),
+               float(m["best_ask"]), float(m["best_ask_size"]))
+        if top[1] >= top[3]:
+            return
+        FAST_TOP[(self.name, pair)] = top
+        b = self.books.get((self.name, pair))
+        if b is None or not b.bids or not b.asks or (b.exch_ts and b.exch_ts >= ts):
+            return
+        b.overlay_top("bid", top[1], top[2])
+        b.overlay_top("ask", top[3], top[4])
+        b.touch(ts)
 
 
 # --------------------------------------------------------------------------
@@ -622,4 +676,4 @@ class BullishTrades(Feed):
 # CF Benchmarks BTC constituents: venue -> feed class
 FEEDS = {f.name: f for f in (Bitstamp, Bullish, Coinbase, CryptoCom, Gemini, Kraken, LMAX)}
 # extra connections some venues need (venue -> feed classes)
-CF_EXTRA_CONNECTIONS = {"bullish": [BullishTrades]}
+CF_EXTRA_CONNECTIONS = {"bullish": [BullishTrades], "coinbase": [CoinbaseTicker]}

@@ -144,3 +144,20 @@ YES contract off both BRTI and FAST BRTI, and prints a speed report: Kalshi host
 race and latency, how late Kalshi's own BRTI series arrives, replica accuracy,
 and a lead table of how far each venue leads BRTI and Kalshi's YES price.
 `--lead venue:pair ...` picks the books used for FAST BRTI.
+
+## Faster feeds (Dec 2026)
+
+Added venues, each on its fastest public feed:
+
+| Venue | Book | Feed |
+|---|---|---|
+| Kalshi Perps | KXBTCPERP (0.0001 BTC contracts, shown in USD/BTC) | margin WebSocket `orderbook_delta` (every change, ~600/s) + trades; needs the Kalshi key env vars |
+| OKX | BTC-USDT, BTC-USDT-SWAP | `books` + `bbo-tbt` (10 ms) + trades, on port 443 |
+| Bitget | BTCUSDT spot / USDT-futures | `books` + `books1` + trades |
+| Hyperliquid | BTC perp | `l2Book` + `bbo` + trades (Tokyo; ~300 ms from the US) |
+| Coinbase Derivatives | BIP-20DEC30-CDE (US perp, 0.01 BTC contracts) | Advanced Trade `level2` + trades |
+| Coinbase spot | BTC-USD | Exchange `ticker` (real time, every match) laid over the 50 ms batched level2 top of book |
+
+Kalshi Perps starts automatically when `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` are set.
+Binance's binary SBE feed and OKX's port 8443 are not reachable from US addresses / through
+proxies that only allow port 443; run outside the US to use them.

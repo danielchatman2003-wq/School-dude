@@ -10,8 +10,8 @@ What it measures:
      late Kalshi's series arrives.
   2. Kalshi WebSocket speed: the shared host vs the dedicated host, raced on
      identical order-book messages; and receive time vs Kalshi's ts_ms.
-  3. Lead/lag at 100 ms resolution, for every one of the 12 books (CF venues plus
-     Binance, Bybit, Deribit): how far each venue's price leads our BRTI and the
+  3. Lead/lag at 50 ms resolution, for every book (CF venues plus Binance, Bybit,
+     Deribit, OKX, Bitget, Hyperliquid, Coinbase's US perp and Kalshi's own BTC perp): how far each venue's price leads our BRTI and the
      Kalshi YES price.
   4. FAST BRTI: the median of the lead venues' mids, each corrected by its
      running basis to BRTI (perps trade at a premium). It anticipates BRTI before
@@ -33,17 +33,17 @@ from .brti import BRTIReplica
 from .constituents import constituents
 import numpy as np
 
-from .feeds import FEEDS
+from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
 from .feeds_extra import EXTRA_VENUES
-from .kalshi import KalshiAuth, KalshiFeed, rest_get
+from .kalshi import KalshiAuth, KalshiFeed, KalshiPerp, rest_get
 from .vol import RealizedVol
 
 YEAR_S = 365 * 24 * 3600
-STEP = 0.1          # analysis sample period (s)
+STEP = 0.05         # analysis sample period (s)
 BASIS_TAU = 60.0    # basis EMA time constant (s)
-DEFAULT_LEAD = ["binance:BTCUSDT-PERP", "binance:BTC/USDT", "bybit:BTCUSDT-PERP", "bybit:BTC/USDT",
-                "deribit:BTC-PERP", "coinbase:BTC/USD", "kraken:BTC/USD", "bitstamp:BTC/USD",
-                "cryptocom:BTC/USD"]
+# venues that moved together with Kalshi's YES price (0 ms lag) in the Dec 2026 test
+DEFAULT_LEAD = ["kalshi_perp:BTC-PERP", "binance:BTCUSDT-PERP", "binance:BTC/USDT",
+                "bybit:BTCUSDT-PERP", "bybit:BTC/USDT", "coinbase:BTC/USD", "okx:BTCUSDT-PERP"]
 
 
 def phi(x):
@@ -80,7 +80,8 @@ class Recorder:
         self.race = {}            # message key -> {host: recv}
         self.ws_lat = {"shared": [], "dedicated": []}
         self.kalshi_brti = []     # (t, v, arrival delay, our avg60 at t)
-        self.series = []          # dict rows every 100 ms
+        self.series = []          # dict rows every STEP seconds
+        self.lat = {}             # book key -> exchange-ts-to-receive latencies (ms)
         self.keys = []            # book keys, in a fixed order
 
     def write(self, rec):
@@ -164,6 +165,8 @@ async def sampler(rep, rv, feed, rec, books, fast):
         for k in rec.keys:
             bk = books[k]
             mids.append((bk.best_bid() + bk.best_ask()) / 2 if bk.bids and bk.asks else None)
+            if bk.exch_ts and now - bk.last_ts < 1:
+                rec.lat.setdefault(k, []).append((bk.last_ts - bk.exch_ts) * 1000)
         row = {"ts": now, "brti": rep.value, "fast": fv, "fair": fair, "fast_fair": ffair,
                "yes_mid": b.yes_mid() if b else None, "yes_bid": b.yes_bid() if b else None,
                "yes_ask": b.yes_ask() if b else None, "market": b.ticker if b else None, "mids": mids}
@@ -204,12 +207,12 @@ def lead_table(rec):
     yes = [rows[i]["yes_mid"] if rows[i]["yes_mid"] is not None else np.nan for i in idx]
     for j, k in enumerate(rec.keys):
         m = [r["mids"][j] if r["mids"][j] is not None else np.nan for r in rows]
-        vb = _xcorr_lead(m, brti, 30)
-        vk = _xcorr_lead([m[i] for i in idx], yes, 50)
+        vb = _xcorr_lead(m, brti, int(3 / STEP))
+        vk = _xcorr_lead([m[i] for i in idx], yes, int(5 / STEP))
         out.append((f"{k[0]}:{k[1]}", vb, vk))
     for name in ("brti", "fast", "fair", "fast_fair"):
         s = [rows[i][name] if rows[i][name] is not None else np.nan for i in idx]
-        out.append((name.upper(), None, _xcorr_lead(s, yes, 50)))
+        out.append((name.upper(), None, _xcorr_lead(s, yes, int(5 / STEP))))
     return out
 
 
@@ -234,15 +237,20 @@ def report(rec, rep):
         if diffs:
             out.append(f"Our BRTI replica 60 s avg - Kalshi's: mean ${statistics.mean(diffs):+.2f}, "
                        f"mean |diff| ${statistics.mean(abs(x) for x in diffs):.2f} (n={len(diffs)})")
+    if rec.lat:
+        out.append("")
+        out.append("FEED DELAY (our receive time - exchange timestamp, median; includes clock offset)")
+        for k, xs in sorted(rec.lat.items(), key=lambda kv: statistics.median(kv[1])):
+            out.append(f"  {k[0] + ':' + k[1]:<26} {statistics.median(xs):7.1f} ms")
     tab = lead_table(rec)
     if tab:
         out.append("")
-        out.append("LEAD TABLE (100 ms resolution; + = this series moves FIRST, by that many ms)")
+        out.append(f"LEAD TABLE ({STEP * 1000:.0f} ms resolution; + = this series moves FIRST, by that many ms)")
         out.append(f"{'series':<24} {'lead over BRTI':>16} {'corr':>6}   {'lead over Kalshi YES':>20} {'corr':>6}")
         for name, vb, vk in tab:
-            fb = f"{vb[0] * 100:+d} ms" if vb else "-"
+            fb = f"{round(vb[0] * STEP * 1000):+d} ms" if vb else "-"
             cb = f"{vb[1]:.2f}" if vb else ""
-            fk = f"{vk[0] * 100:+d} ms" if vk else "-"
+            fk = f"{round(vk[0] * STEP * 1000):+d} ms" if vk else "-"
             ck = f"{vk[1]:.2f}" if vk else ""
             out.append(f"{name:<24} {fb:>16} {cb:>6}   {fk:>20} {ck:>6}")
     else:
@@ -307,6 +315,9 @@ async def main():
     cf = [FEEDS[ex](cons[ex], books) for ex in cons]
     cf_map = {(f.name, p): f for f in cf for p in f.pairs.values()}
     extra = [cls(None, books) for classes in EXTRA_VENUES.values() for cls in classes]
+    extra.append(KalshiPerp(None, books, auth))
+    extra += [cls(cons[ex], books) for ex in cons for cls in CF_EXTRA_CONNECTIONS.get(ex, [])
+              if cls.__name__ != "BullishTrades"]
     lead_keys = [tuple(x.split(":", 1)) for x in args.lead]
     fast = FastBRTI(books, lead_keys)
     rep = BRTIReplica(books, list(cons), cf_map)

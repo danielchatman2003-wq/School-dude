@@ -24,6 +24,9 @@ from . import trades as trades_mod
 from . import vol as vol_mod
 from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
 from .feeds_extra import EXTRA_VENUES
+from .kalshi import perp_venues
+
+EXTRA_VENUES = {**EXTRA_VENUES, **perp_venues()}
 
 try:
     import orjson
@@ -176,7 +179,7 @@ async def main():
     ap.add_argument("--exchanges", nargs="*",
                     help="subset of: " + " ".join(list(FEEDS) + list(EXTRA_VENUES)))
     ap.add_argument("--cf-only", action="store_true",
-                    help="only the CF Benchmarks constituents (no Binance/Bybit/Deribit)")
+                    help="only the CF Benchmarks constituents (no other venues)")
     ap.add_argument("--eur", action="store_true", help="also stream BTC/EUR where it is a constituent")
     ap.add_argument("--interval", type=float, default=0.1, help="seconds between screen/file updates (default 0.1)")
     ap.add_argument("--jsonl", help="append book snapshots to this JSON-lines file each interval")
