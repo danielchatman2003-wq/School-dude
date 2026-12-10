@@ -541,8 +541,8 @@ class Trader:
         if n_now < 60 or n_b < 60:
             self.last_signal = f"60-RTI average not full yet ({n_now}/60)"
             return 0
-        pts = [p for t, p in self.brti_hist if now - t <= a.scalp_regime][::20]     # 1 s samples
-        if len(pts) < a.scalp_regime * 0.8:
+        pts = [p for t, p in self.brti_hist if now - t <= a.scalp_regime][::int(20 * a.chop_step)]  # every --chop-step s
+        if len(pts) < a.scalp_regime / a.chop_step * 0.8:
             self.last_signal = "collecting BRTI history"
             return 0
         net = pts[-1] - pts[0]
@@ -1370,6 +1370,8 @@ def main():
                     help="clean-move ratio (net / total path) needed to enter")
     ap.add_argument("--scalp-er-exit", type=float, default=0.4,
                     help="below this clean-move ratio the window is choppy: no trading, stop scalping")
+    ap.add_argument("--chop-step", type=float, default=5.0,
+                    help="seconds between the BRTI samples used for the clean-move ratio")
     ap.add_argument("--chop-wait", type=float, default=20.0,
                     help="after any chop, wait this many seconds of clean movement before trading")
     ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
