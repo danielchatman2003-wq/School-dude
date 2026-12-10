@@ -1,19 +1,24 @@
-"""A local L2 order book (price -> size per side)."""
+"""A local L2 order book backed by sorted dicts: best bid/ask in O(1)."""
 
 import time
 
+from sortedcontainers import SortedDict
+
 
 class Book:
-    __slots__ = ("exchange", "pair", "bids", "asks", "updates", "last_ts", "max_depth")
+    __slots__ = ("exchange", "pair", "bids", "asks", "updates", "last_ts", "exch_ts",
+                 "max_depth", "listener")
 
     def __init__(self, exchange: str, pair: str, max_depth: int | None = None):
         self.exchange = exchange
         self.pair = pair
-        self.bids: dict[float, float] = {}
-        self.asks: dict[float, float] = {}
+        self.bids = SortedDict()  # ascending; best bid is the last key
+        self.asks = SortedDict()  # ascending; best ask is the first key
         self.updates = 0
-        self.last_ts = 0.0
-        self.max_depth = max_depth  # trim to this many levels (feeds that only maintain top-N)
+        self.last_ts = 0.0       # local receive time of the last update (epoch s)
+        self.exch_ts = None      # exchange timestamp of the last update (epoch s), if the feed sends one
+        self.max_depth = max_depth  # feeds that only maintain the top N levels
+        self.listener = None     # callable(book), run after every update
 
     # -- mutation -------------------------------------------------------
     def clear(self):
@@ -28,45 +33,60 @@ class Book:
         else:
             book[p] = q
 
-    def replace(self, bids, asks):
-        """Replace the whole book from iterables of (price, qty)."""
-        self.bids = {float(p): float(q) for p, q in bids if float(q) != 0.0}
-        self.asks = {float(p): float(q) for p, q in asks if float(q) != 0.0}
-        self.touch()
+    def add_qty(self, side: str, price: float, delta: float):
+        """Add (or subtract) size at a level; used by order-by-order (L3) feeds."""
+        book = self.bids if side == "bid" else self.asks
+        q = book.get(price, 0.0) + delta
+        if q <= 1e-12:
+            book.pop(price, None)
+        else:
+            book[price] = q
 
-    def touch(self):
+    def replace(self, bids, asks, exch_ts=None):
+        """Replace the whole book from iterables of (price, qty)."""
+        self.bids = SortedDict({float(p): float(q) for p, q in bids if float(q) != 0.0})
+        self.asks = SortedDict({float(p): float(q) for p, q in asks if float(q) != 0.0})
+        self.touch(exch_ts)
+
+    def touch(self, exch_ts=None):
         if self.max_depth:
-            self._trim()
+            n = self.max_depth
+            while len(self.bids) > n:
+                self.bids.popitem(0)    # drop worst (lowest) bid
+            while len(self.asks) > n:
+                self.asks.popitem(-1)   # drop worst (highest) ask
         self.updates += 1
         self.last_ts = time.time()
-
-    def _trim(self):
-        n = self.max_depth
-        if len(self.bids) > n:
-            for p in sorted(self.bids, reverse=True)[n:]:
-                del self.bids[p]
-        if len(self.asks) > n:
-            for p in sorted(self.asks)[n:]:
-                del self.asks[p]
+        self.exch_ts = exch_ts
+        if self.listener:
+            self.listener(self)
 
     # -- views ----------------------------------------------------------
     def best_bid(self):
-        return max(self.bids) if self.bids else None
+        return self.bids.peekitem(-1)[0] if self.bids else None
 
     def best_ask(self):
-        return min(self.asks) if self.asks else None
+        return self.asks.peekitem(0)[0] if self.asks else None
+
+    def latency_ms(self):
+        """Local receive time minus exchange timestamp (needs NTP-synced clock)."""
+        if self.exch_ts is None:
+            return None
+        return (self.last_ts - self.exch_ts) * 1000
 
     def levels(self, n: int = 10):
-        b = sorted(self.bids.items(), key=lambda x: -x[0])[:n]
-        a = sorted(self.asks.items(), key=lambda x: x[0])[:n]
+        nb, na = min(n, len(self.bids)), min(n, len(self.asks))
+        b = [(p, self.bids[p]) for p in reversed(self.bids.keys()[-nb:])] if nb else []
+        a = [(p, self.asks[p]) for p in self.asks.keys()[:na]] if na else []
         return b, a
 
-    def snapshot(self, n: int | None = None):
-        b, a = self.levels(n or 10**9)
+    def snapshot(self, n: int = 25):
+        b, a = self.levels(n)
         return {
             "exchange": self.exchange,
             "pair": self.pair,
-            "ts": self.last_ts,
+            "recv_ts": self.last_ts,
+            "exch_ts": self.exch_ts,
             "bids": b,
             "asks": a,
         }
