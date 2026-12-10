@@ -82,6 +82,54 @@ def now_s():
 
 
 # --------------------------------------------------------------------------
+def phi(z):
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
+class Sigma1s:
+    """Live 1-second volatility in $: sigma_t^2 = 0.95 sigma_{t-1}^2 + 0.05 (P_t - P_{t-1})^2."""
+
+    SEED = 20   # first estimate = mean square of the first 20 one-second changes
+
+    def __init__(self):
+        self.prev = None
+        self.var = None
+        self.seed = []
+
+    def update(self, p):
+        if self.prev is not None:
+            d2 = (p - self.prev) ** 2
+            if self.var is None:
+                self.seed.append(d2)
+                if len(self.seed) >= self.SEED:
+                    self.var = sum(self.seed) / len(self.seed)
+            else:
+                self.var = 0.95 * self.var + 0.05 * d2
+        self.prev = p
+
+    @property
+    def value(self):
+        return math.sqrt(self.var) if self.var is not None else None
+
+
+def fair_value(p_live, strike, close_ts, now, sigma, locked_ticks):
+    """The user's model. Fair = Phi(Z).
+    t_rem > 60 s:  Z = (P - K) / (sigma * sqrt(t_rem - 39.5))
+    t_rem <= 60 s: m ticks locked (sum S_m), n = 60 - m left:
+                   Z = (P - (60 K - S_m) / n) / (sigma * sqrt((n + 1)(2n + 1) / (6 n)))"""
+    if p_live is None or strike is None or not sigma:
+        return None
+    t_rem = close_ts - now
+    if t_rem > 60:
+        return phi((p_live - strike) / (sigma * math.sqrt(t_rem - 39.5)))
+    m = len(locked_ticks)
+    n = 60 - m
+    if n <= 0:
+        return 1.0 if sum(locked_ticks) / 60 >= strike else 0.0
+    target = (60 * strike - sum(locked_ticks)) / n
+    return phi((p_live - target) / (sigma * math.sqrt((n + 1) * (2 * n + 1) / (6 * n))))
+
+
 class Rest:
     """Signed Kalshi REST calls on a kept-alive HTTPS connection (one per thread)."""
 
@@ -146,8 +194,9 @@ class Side:
 
 
 class Trader:
-    def __init__(self, args, rest, kfeed, rep, fast, rv, books, cf_keys):
+    def __init__(self, args, rest, kfeed, rep, fast, rv, books, cf_keys, sigma=None):
         self.a = args
+        self.sigma = sigma
         self.rest, self.kfeed, self.rep, self.fast, self.rv = rest, kfeed, rep, fast, rv
         self.books, self.cf_keys = books, cf_keys
         self.sides = {"bid": Side("bid"), "ask": Side("ask")}
@@ -206,7 +255,9 @@ class Trader:
             bad.append("private order feed down")
         if self.rest_errors >= 5:
             self.halted = self.halted or f"{self.rest_errors} order calls failed to reach Kalshi"
-        if not (self.rv.rv(300, now) or self.rv.live()):
+        if self.a.model == "user" and not (self.sigma and self.sigma.value):
+            bad.append("1-second volatility warming up")
+        elif self.a.model == "old" and not (self.rv.rv(300, now) or self.rv.live()):
             bad.append("no volatility yet")
         if self.offset is None and not self.a.no_cal:
             bad.append("waiting for strike calibration at next market open")
@@ -468,7 +519,7 @@ class Trader:
                     "fair": fair, "k_bid": b.yes_bid() if b else None, "k_ask": b.yes_ask() if b else None,
                     "want": want, "resting": {n: (s.price, s.count) for n, s in self.sides.items()},
                     "pos": self.pos.get(b.ticker, 0.0) if b else 0.0, "pnl": round(pnl, 4), "note": note,
-                    "edge": round(getattr(self, "last_edge", 0), 4), "trend": round(getattr(self, "last_trend", 0), 4)})
+                    "sigma1s": self.sigma.value if self.sigma else None, "edge": round(getattr(self, "last_edge", 0), 4), "trend": round(getattr(self, "last_trend", 0), 4)})
             if self.halted and not any(s.order_id or s.busy for s in self.sides.values()):
                 return
 
@@ -476,6 +527,12 @@ class Trader:
         if b is None or b.strike is None:
             return None
         off = self.offset or 0.0
+        if self.a.model == "user":
+            close = int(b.close_ts)
+            locked = [self.rep.per_second[s] - off for s in range(close - 59, min(int(now), close) + 1)
+                      if s in self.rep.per_second] if now > close - 60 else []
+            p_live = self.fast.value - off if self.fast.value is not None else None
+            return fair_value(p_live, b.strike, b.close_ts, now, self.sigma.value, locked)
         eff = SimpleNamespace(strike=b.strike + off, close_ts=b.close_ts)
         return fair_yes(self.rep, self.rv, eff, now, spot=self.fast.value)
 
@@ -613,7 +670,8 @@ async def amain(args):
     fast = FastBRTI(books, LEAD)
     tr = None
     kfeed = KalshiFeed(auth, "shared", lambda *e: tr and tr.on_kalshi(*e))
-    tr = Trader(args, rest, kfeed, rep, fast, rv, books, [(ex, "BTC/USD") for ex in cons])
+    sigma = Sigma1s()
+    tr = Trader(args, rest, kfeed, rep, fast, rv, books, [(ex, "BTC/USD") for ex in cons], sigma)
 
     async def vol_sampler():
         last = None
@@ -622,6 +680,7 @@ async def amain(args):
             if rep.value is not None and int(time.time()) != last:
                 last = int(time.time())
                 rv.add(time.time(), rep.value)
+                sigma.update(rep.value)
 
     tasks = [asyncio.create_task(f.run()) for f in feeds]
     tasks += [asyncio.create_task(rep.run()), asyncio.create_task(kfeed.run()),
@@ -669,6 +728,8 @@ def main():
     ap.add_argument("--max-pos", type=float, default=3, help="max net YES contracts either way, per market")
     ap.add_argument("--max-loss", type=float, default=5.0, help="stop everything at this session loss ($)")
     ap.add_argument("--edge", type=float, default=0.03, help="quote this far from fair (in $ per contract)")
+    ap.add_argument("--model", choices=["user", "old"], default="user",
+                    help="user: Phi(Z) with EWMA 1-second vol (default); old: realized-vol model")
     ap.add_argument("--no-cal", action="store_true", help="quote before the first strike calibration")
     ap.add_argument("--bias", type=float, default=None,
                     help="start with this replica bias ($, our 60 s avg - strike) from an earlier calibration")
