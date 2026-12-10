@@ -225,6 +225,7 @@ class Trader:
         self.scalp_dir = 0      # +1 rode a rise (long YES), -1 rode a fall (short YES)
         self.scalp_want = None  # (direction, until_ts): rest a maker entry while the move lasts
         self.scalp_peak = None  # best BRTI since entry (for the reversal exit)
+        self.scalp_scratch = False  # move died: target lowered to the entry price
         self.last_signal = ""
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
@@ -299,6 +300,7 @@ class Trader:
             self.held[ticker] = (now_s(), price)
             self.scalp_peak = None
             self.scalp_want = None
+            self.scalp_scratch = False
         self.cash[ticker] = self.cash.get(ticker, 0.0) - sgn * price * count
         self.fills += 1
         self.write({"src": "fill", "mode": source, "ticker": ticker, "side": book_side,
@@ -353,7 +355,7 @@ class Trader:
             return None, None, "no fair"
         tleft = b.close_ts - now
         inv = self.pos.get(b.ticker, 0.0)
-        if tleft < a.taker_before:
+        if tleft < a.taker_before and not (a.strategy == "scalp" and not a.scalp_allow_loss):
             return None, None, "taker exit window"
         if tleft < a.stop_before and abs(inv) < 1e-9:
             return None, None, f"last {a.stop_before:.0f}s"
@@ -377,6 +379,8 @@ class Trader:
             entry = hs[1]
             # target: 2c at first, 1c once we've held for --scalp-tp-step seconds
             tp_d = a.scalp_tp if now - hs[0] < a.scalp_tp_step else min(a.scalp_tp, 0.01)
+            if self.scalp_scratch:
+                tp_d = 0.0      # move died: sell at what we paid - never lower
             if inv > 0:
                 tp = round(entry + tp_d, 2)
                 if k_bid is not None and tp <= k_bid:
@@ -583,6 +587,17 @@ class Trader:
             self.next_entry = now_s() + self.a.scalp_cooldown
             self.entering = False
 
+    def exit_not_lower(self, b):
+        """Kalshi's price would close the position at or above what we paid."""
+        hs, inv = self.held.get(b.ticker), self.pos.get(b.ticker, 0.0)
+        if not hs:
+            return False
+        if inv > 0:
+            p = b.yes_bid()
+            return p is not None and p - self.taker_fee(p) >= hs[1]
+        p = b.yes_ask()
+        return p is not None and p + self.taker_fee(p) <= hs[1]
+
     def hold_breach(self, now, b, fair):
         """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
         opened, entry = self.held[b.ticker]
@@ -595,10 +610,15 @@ class Trader:
                     self.scalp_peak = p_now
                 give_back = (self.scalp_peak - p_now) * d
                 need = self.a.scalp_rev_k * sig * math.sqrt(self.a.scalp_window)
-                if give_back >= need:
-                    return f"move reversed: BRTI gave back ${give_back:.2f} from its best (limit {need:.2f})"
-            if now - opened > self.a.scalp_max_hold:
-                return f"held {now - opened:.0f}s"
+                if give_back >= need and not self.scalp_scratch:
+                    self.scalp_scratch = True
+                    print(f"SCALP move reversed (BRTI gave back ${give_back:.2f}): sell moved to the entry price",
+                          flush=True)
+            if now - opened > self.a.scalp_max_hold and not self.scalp_scratch:
+                self.scalp_scratch = True
+                print(f"SCALP held {now - opened:.0f}s: sell moved to the entry price", flush=True)
+            if not self.a.scalp_allow_loss:
+                return None
             if b.close_ts - now < self.a.taker_before:
                 return "window ending"
             return None
@@ -830,7 +850,8 @@ class Trader:
             # Kalshi's live book, so it runs even when one of our feeds is stale.
             if b is not None and b.close_ts - now < a.taker_before and b.close_ts > now + 1 \
                     and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and now - b.last_recv < 3 \
-                    and not self.exiting and now >= self.exit_retry:
+                    and not self.exiting and now >= self.exit_retry \
+                    and (a.strategy != "scalp" or a.scalp_allow_loss or self.exit_not_lower(b)):
                 asyncio.create_task(self.taker_exit(b, "close"))
             elif b is not None and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and b.ticker in self.held \
                     and now - b.last_recv < 3 and not self.exiting and now >= self.exit_retry \
@@ -848,7 +869,7 @@ class Trader:
                     self.scalp_dir = d
                 elif self.scalp_want and now >= self.scalp_want[1]:
                     self.scalp_want = None
-            elif b is not None and not self.guard_fail and a.take_exits \
+            elif b is not None and not self.guard_fail and a.take_exits and a.strategy != "scalp" \
                     and self.take_exit(now, b, fair) is not None:
                 asyncio.create_task(self.taker_exit(b, "kalshi pays above fair"))
             self.decisions += 1
@@ -1117,7 +1138,10 @@ def main():
                     help="the maker entry rests this long after the last signal, then is cancelled")
     ap.add_argument("--scalp-rev-k", type=float, default=1.0,
                     help="exit when BRTI gives back k x its normal 3 s move from its best since entry")
-    ap.add_argument("--scalp-max-hold", type=float, default=60, help="never hold a scalp longer than N s")
+    ap.add_argument("--scalp-max-hold", type=float, default=60,
+                    help="after N s the sell drops to the entry price")
+    ap.add_argument("--scalp-allow-loss", action="store_true",
+                    help="allow the final close in the last --taker-before seconds below entry")
     ap.add_argument("--scalp-stall", type=float, default=1.0, help=argparse.SUPPRESS)
     ap.add_argument("--scalp-grace", type=float, default=0.5, help=argparse.SUPPRESS)
     ap.add_argument("--scalp-min-time", type=float, default=90, help="no entries in the last N seconds")
