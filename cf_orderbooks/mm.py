@@ -1,0 +1,631 @@
+"""Market maker for Kalshi's 15-minute BTC markets (KXBTC15M).
+
+DECISIONS USE ONLY OUR OWN FEEDS:
+  * our BRTI replica (brti.py) built live from the 7 CF constituent exchange books
+  * the fast price: our lead exchanges (Kalshi BTC perp, Binance, Bybit, Coinbase,
+    OKX) each corrected by its running premium to our BRTI replica
+  * our realized volatility of the replica
+From Kalshi we read only what we trade against: the market's order book, its
+strike and close time, and our own orders / fills / position.
+
+Every 50 ms:
+  1. GUARDS - every input must be live. If any is stale, all orders are cancelled
+     and nothing is quoted until it is live again:
+       replica updated < 0.5 s ago from >= 5 CF exchanges; >= 5 CF books updated in
+       the last 2 s; >= 3 lead books updated in the last 1 s; Kalshi market feed
+       connected with a message in the last 10 s; Kalshi messages arriving < 0.5 s
+       after their timestamp; this program's loop not running late (> 0.1 s);
+       private order feed connected (live mode).
+  1b. CALIBRATION - at every market open Kalshi sets the strike = the official
+     60 s BRTI average. We compare our replica's own 60 s average for that same
+     minute with it; the median of the last few differences is our replica's bias
+     and is removed. No quoting until the first calibration is done.
+  2. FAIR - P(YES) = P(60 s average of BRTI before close >= strike), using the
+     replica's own one-second values for the part of the window already seen,
+     the fast price for where BRTI is now, and our realized vol.
+  3. QUOTE - bid = fair - edge, ask = fair + edge, shifted against our inventory;
+     post-only (we never take, so no fees on this series), never crossing
+     Kalshi's book (our own orders excluded); one side is dropped at the position
+     limit; nothing in the last `--stop-before` seconds or outside 0.10-0.90.
+  4. ORDERS - create / amend / cancel so resting orders match the quote. Every
+     order expires on Kalshi's side after `--ttl` seconds unless refreshed, so a
+     crash cannot leave stale orders working. All orders are cancelled on exit.
+
+RISK: max contracts per order, max position per market, and a session loss limit
+(realized + open positions valued at fair) that cancels everything and stops.
+
+MODES:
+  default  PAPER: same live data and decisions; orders are logged, not sent.
+           Fills are simulated only when a Kalshi trade prints THROUGH our price.
+  --live   REAL ORDERS with real money.
+
+Every decision is written to --log (JSONL) with the age of every input, the fair
+value, the quote, Kalshi's book, and each order round trip in milliseconds.
+"""
+
+import argparse
+import asyncio
+import http.client
+import json
+import logging
+import math
+import statistics
+import threading
+import time
+import uuid
+from collections import deque
+from types import SimpleNamespace
+
+import websockets
+
+from .brti import BRTIReplica
+from .constituents import constituents
+from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
+from .feeds_extra import EXTRA_VENUES
+from .kalshi import WS_HOSTS, KalshiAuth, KalshiFeed, KalshiPerp, rest_get
+from .kalshi_test import STEP, FastBRTI, fair_yes
+from .vol import RealizedVol
+
+REST_HOST = "external-api.kalshi.com"
+API = "/trade-api/v2"
+LEAD = [("kalshi_perp", "BTC-PERP"), ("binance", "BTCUSDT-PERP"), ("binance", "BTC/USDT"),
+        ("bybit", "BTCUSDT-PERP"), ("bybit", "BTC/USDT"), ("coinbase", "BTC/USD"), ("okx", "BTCUSDT-PERP")]
+TICK = 0.01
+log = logging.getLogger("mm")
+
+
+def now_s():
+    return time.time()
+
+
+# --------------------------------------------------------------------------
+class Rest:
+    """Signed Kalshi REST calls on a kept-alive HTTPS connection (one per thread)."""
+
+    def __init__(self, auth):
+        self.auth = auth
+        self.local = threading.local()
+
+    def _conn(self):
+        c = getattr(self.local, "conn", None)
+        if c is None:
+            c = self.local.conn = http.client.HTTPSConnection(REST_HOST, timeout=5)
+        return c
+
+    def call(self, method, path, body=None, query=""):
+        full = API + path
+        headers = {**self.auth.headers(method, full), "User-Agent": "cf-orderbooks-mm",
+                   "Content-Type": "application/json"}
+        data = json.dumps(body) if body is not None else None
+        for attempt in (0, 1):
+            c = self._conn()
+            try:
+                t0 = time.perf_counter()
+                c.request(method, full + query, body=data, headers=headers)
+                r = c.getresponse()
+                raw = r.read()
+                ms = (time.perf_counter() - t0) * 1000
+                try:
+                    payload = json.loads(raw) if raw else {}
+                except ValueError:
+                    payload = {"raw": raw[:200].decode(errors="replace")}
+                return r.status, payload, ms
+            except (http.client.HTTPException, OSError):
+                c.close()
+                self.local.conn = None
+                if attempt:
+                    raise
+        raise RuntimeError("unreachable")
+
+
+# --------------------------------------------------------------------------
+class Side:
+    """Our one resting order on one side ("bid" = buy YES, "ask" = sell YES)."""
+
+    def __init__(self, name):
+        self.name = name
+        self.coid = None
+        self.order_id = None
+        self.price = None
+        self.count = 0.0        # resting remaining
+        self.filled = 0.0       # filled on this order
+        self.expires = 0
+        self.busy = False       # a REST call for this side is in flight
+        self.disabled_until = 0.0
+
+
+class Trader:
+    def __init__(self, args, rest, kfeed, rep, fast, rv, books, cf_keys):
+        self.a = args
+        self.rest, self.kfeed, self.rep, self.fast, self.rv = rest, kfeed, rep, fast, rv
+        self.books, self.cf_keys = books, cf_keys
+        self.sides = {"bid": Side("bid"), "ask": Side("ask")}
+        self.market = None
+        self.pos = {}           # ticker -> net YES contracts
+        self.cash = {}          # ticker -> cash flow from fills ($)
+        self.settled = {}       # ticker -> final P&L ($)
+        self.halted = None      # reason we stopped for good (kill switch)
+        self.guard_fail = []
+        self.last_loop = None
+        self.kalshi_lat = deque(maxlen=200)
+        self.private_ok = not args.live
+        self.order_ms = deque(maxlen=500)
+        self.decisions = 0
+        self.logf = open(args.log, "a", buffering=1) if args.log else None
+        self.fills = 0
+        self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
+        self.offset = None
+        self.calibrating = set()
+
+    # ---------------------------------------------------------------- logging
+    def write(self, rec):
+        if self.logf:
+            self.logf.write(json.dumps(rec, default=str) + "\n")
+
+    # ---------------------------------------------------------------- guards
+    def guards(self, now, b):
+        bad = []
+        rep = self.rep
+        if rep.ts is None or now - rep.ts > 0.5:
+            bad.append("replica stale")
+        elif len(rep.details.get("used", [])) < 5:
+            bad.append(f"replica uses {len(rep.details.get('used', []))}/7 exchanges")
+        fresh_cf = sum(1 for k in self.cf_keys if k in self.books and now - self.books[k].last_ts < 2)
+        if fresh_cf < 5:
+            bad.append(f"only {fresh_cf} CF books live")
+        fresh_lead = sum(1 for k in LEAD if k in self.books and now - self.books[k].last_ts < 1)
+        if fresh_lead < 3 or self.fast.value is None:
+            bad.append(f"only {fresh_lead} lead books live")
+        if not self.kfeed.connected:
+            bad.append("kalshi feed down")
+        if b is None:
+            bad.append("no kalshi market")
+        elif now - b.last_recv > 10:
+            bad.append("kalshi book quiet > 10 s")
+        if self.kalshi_lat and statistics.median(self.kalshi_lat) > 500:
+            bad.append("kalshi data late")
+        if self.last_loop is not None and now - self.last_loop > 0.1 + STEP:
+            bad.append(f"loop late {now - self.last_loop - STEP:.2f}s")
+        if not self.private_ok:
+            bad.append("private order feed down")
+        if not (self.rv.rv(300, now) or self.rv.live()):
+            bad.append("no volatility yet")
+        if self.offset is None and not self.a.no_cal:
+            bad.append("waiting for strike calibration at next market open")
+        if b is not None and b.strike is None:
+            bad.append("strike not known yet")
+        return bad
+
+    # ---------------------------------------------------------------- P&L
+    def pnl(self, fair):
+        total = sum(self.settled.values())
+        for t, p in self.pos.items():
+            if t in self.settled:
+                continue
+            b = self.market
+            km = b.yes_mid() if (b and t == b.ticker) else None
+            mark = km if km is not None else 0.5   # value open positions at Kalshi's mid
+            total += self.cash.get(t, 0.0) + p * mark
+        return total
+
+    def on_fill(self, ticker, book_side, price, count, ts, source):
+        sgn = 1 if book_side == "bid" else -1
+        self.pos[ticker] = self.pos.get(ticker, 0.0) + sgn * count
+        self.cash[ticker] = self.cash.get(ticker, 0.0) - sgn * price * count
+        self.fills += 1
+        self.write({"src": "fill", "mode": source, "ticker": ticker, "side": book_side,
+                    "price": price, "count": count, "ts": ts, "pos": self.pos[ticker]})
+
+    # ---------------------------------------------------------------- quoting
+    @staticmethod
+    def _best_ex(levels, own_price, own_size, best_first):
+        """Best price on one side of Kalshi's book with our own resting size removed."""
+        items = reversed(levels.items()) if best_first else levels.items()
+        for p, q in items:
+            if own_price is not None and abs(p - own_price) < 1e-9:
+                q -= own_size
+            if q > 1e-9:
+                return p
+        return None
+
+    def target(self, now, b, fair):
+        a = self.a
+        if fair is None:
+            return None, None, "no fair"
+        tleft = b.close_ts - now
+        if tleft < a.stop_before:
+            return None, None, f"last {a.stop_before:.0f}s"
+        inv = self.pos.get(b.ticker, 0.0)
+        center = fair - a.skew * inv
+        bid = math.floor((center - a.edge) / TICK + 1e-9) * TICK
+        ask = math.ceil((center + a.edge) / TICK - 1e-9) * TICK
+        # never cross Kalshi's book (own orders excluded): stay post-only makers
+        sb, sa = self.sides["bid"], self.sides["ask"]
+        k_bid = self._best_ex(b.yes, sb.price, sb.count, True)
+        no_best = self._best_ex(b.no, None if sa.price is None else round(1 - sa.price, 4), sa.count, True)
+        k_ask = round(1 - no_best, 4) if no_best is not None else None
+        if k_ask is not None and bid >= k_ask:
+            bid = round(k_ask - TICK, 2)
+        if k_bid is not None and ask <= k_bid:
+            ask = round(k_bid + TICK, 2)
+        bid, ask = round(bid, 2), round(ask, 2)
+        if inv >= a.max_pos or not 0.10 <= bid <= 0.90:
+            bid = None
+        if inv <= -a.max_pos or not 0.10 <= ask <= 0.90:
+            ask = None
+        return bid, ask, ""
+
+    # ---------------------------------------------------------------- orders
+    async def _call(self, side, method, path, body=None, query=""):
+        t0 = now_s()
+        st, payload, ms = await asyncio.to_thread(self.rest.call, method, path, body, query)
+        self.order_ms.append(ms)
+        self.write({"src": "rest", "side": side.name, "method": method, "path": path, "status": st,
+                    "ms": round(ms, 1), "sent": t0, "resp": payload})
+        return st, payload
+
+    async def place(self, side, ticker, price, count):
+        side.busy = True
+        try:
+            coid = f"mm-{uuid.uuid4().hex[:20]}"
+            exp = int(now_s() + self.a.ttl)
+            if not self.a.live:
+                side.coid, side.order_id, side.price, side.count, side.filled, side.expires = \
+                    coid, coid, price, count, 0.0, exp
+                self.write({"src": "paper_order", "action": "create", "side": side.name, "price": price,
+                            "count": count, "ticker": ticker})
+                return
+            st, p = await self._call(side, "POST", "/portfolio/events/orders", {
+                "ticker": ticker, "client_order_id": coid, "side": side.name, "count": f"{count:.2f}",
+                "price": f"{price:.4f}", "time_in_force": "good_till_canceled", "expiration_time": exp,
+                "post_only": True, "self_trade_prevention_type": "maker", "cancel_order_on_pause": True})
+            if st == 201:
+                side.coid, side.order_id, side.price, side.expires = coid, p.get("order_id"), price, exp
+                side.count, side.filled = float(p.get("remaining_count", count)), 0.0
+                fc = float(p.get("fill_count", 0) or 0)
+                if fc:
+                    self.on_fill(ticker, side.name, price, fc, now_s(), "live")
+            else:
+                side.disabled_until = now_s() + 2   # e.g. post-only would cross, balance
+        finally:
+            side.busy = False
+
+    async def amend(self, side, ticker, price):
+        side.busy = True
+        try:
+            exp = int(now_s() + self.a.ttl)
+            if not self.a.live:
+                side.price, side.expires = price, exp
+                self.write({"src": "paper_order", "action": "amend", "side": side.name, "price": price})
+                return
+            new_coid = f"mm-{uuid.uuid4().hex[:20]}"
+            body = {"ticker": ticker, "side": side.name, "count": f"{side.filled + side.count:.2f}",
+                    "client_order_id": side.coid, "updated_client_order_id": new_coid,
+                    "expiration_time": exp}
+            if price is not None and price != side.price:
+                body["price"] = f"{price:.4f}"
+            st, p = await self._call(side, "POST", f"/portfolio/events/orders/{side.order_id}/amend", body)
+            if st in (200, 201):
+                o = p.get("order", p)
+                side.coid = new_coid
+                side.order_id = o.get("order_id", side.order_id)
+                side.price = price if price is not None else side.price
+                side.expires = exp
+            else:
+                await self._cancel_now(side, ticker)
+        finally:
+            side.busy = False
+
+    async def _cancel_now(self, side, ticker):
+        if self.a.live and side.order_id:
+            await self._call(side, "DELETE", f"/portfolio/events/orders/{side.order_id}",
+                             query=f"?market_ticker={ticker}")
+        elif side.order_id:
+            self.write({"src": "paper_order", "action": "cancel", "side": side.name})
+        side.coid = side.order_id = side.price = None
+        side.count = side.filled = 0.0
+
+    async def cancel(self, side, ticker):
+        if side.order_id is None:
+            return
+        side.busy = True
+        try:
+            await self._cancel_now(side, ticker)
+        finally:
+            side.busy = False
+
+    async def cancel_all(self):
+        t = self.market.ticker if self.market else None
+        await asyncio.gather(*(self.cancel(s, t) for s in self.sides.values() if not s.busy))
+
+    def sync(self, now, b, want):
+        """Start REST work (without waiting) to make each side match the quote."""
+        a = self.a
+        for name, price in want.items():
+            s = self.sides[name]
+            if s.busy or now < s.disabled_until:
+                continue
+            if price is None:
+                if s.order_id:
+                    asyncio.create_task(self.cancel(s, b.ticker))
+            elif s.order_id is None:
+                asyncio.create_task(self.place(s, b.ticker, price, a.size))
+            elif abs(price - s.price) > 1e-9 or s.expires - now < a.ttl / 2:
+                asyncio.create_task(self.amend(s, b.ticker, price))
+
+    # ---------------------------------------------------------------- paper fills
+    def paper_trade(self, b, msg):
+        """Simulated fill: only when a Kalshi trade prints strictly THROUGH our price."""
+        if self.a.live or b is not self.market:
+            return
+        p = float(msg.get("yes_price_dollars") or 0)
+        n = float(msg.get("count_fp") or 0)
+        for s in self.sides.values():
+            if s.order_id is None or s.count <= 0:
+                continue
+            if (s.name == "bid" and p < s.price - 1e-9) or (s.name == "ask" and p > s.price + 1e-9):
+                q = min(n, s.count)
+                s.count -= q
+                s.filled += q
+                self.on_fill(b.ticker, s.name, s.price, q, now_s(), "paper")
+                if s.count <= 1e-9:
+                    s.coid = s.order_id = s.price = None
+                    s.count = s.filled = 0.0
+
+    # ---------------------------------------------------------------- main loop
+    async def run(self):
+        a = self.a
+        while True:
+            await asyncio.sleep(STEP - time.time() % STEP)
+            now = now_s()
+            b = self.kfeed.current
+            if self.rep.value is not None:
+                self.fast.update(self.rep.value, now)
+            if b is not self.market:
+                if self.market is not None:
+                    await self.cancel_all()
+                    asyncio.create_task(self.settle_later(self.market))
+                self.market = b
+            bad = self.guards(now, b)
+            self.last_loop = now
+            fair = None
+            if b is not None and b.ticker not in self.calibrating:
+                self.calibrating.add(b.ticker)
+                asyncio.create_task(self.calibrate(b))
+            if not bad:
+                fair = self.fair(b, now)
+            pnl = self.pnl(fair)
+            if pnl < -a.max_loss and not self.halted:
+                self.halted = f"loss limit: P&L ${pnl:.2f} < -${a.max_loss:.2f}"
+            if self.halted:
+                bad = [self.halted]
+            if bad:
+                if any(s.order_id for s in self.sides.values()):
+                    await self.cancel_all()
+                self.guard_fail = bad
+                want, note = {"bid": None, "ask": None}, "; ".join(bad)
+            else:
+                self.guard_fail = []
+                bid, ask, note = self.target(now, b, fair)
+                want = {"bid": bid, "ask": ask}
+                self.sync(now, b, want)
+            self.decisions += 1
+            if self.decisions % 2 == 0 or bad:   # log at 10 Hz
+                lead_ages = [now - self.books[k].last_ts for k in LEAD if k in self.books]
+                self.write({
+                    "src": "decision", "ts": now, "market": b.ticker if b else None,
+                    "strike": b.strike if b else None, "secs_left": round(b.close_ts - now, 1) if b else None,
+                    "brti": self.rep.value, "brti_age_ms": round((now - self.rep.ts) * 1000) if self.rep.ts else None,
+                    "fast": self.fast.value, "lead_age_ms": round(min(lead_ages) * 1000) if lead_ages else None,
+                    "kalshi_age_ms": round((now - b.last_recv) * 1000) if b else None,
+                    "kalshi_lat_ms": round(statistics.median(self.kalshi_lat)) if self.kalshi_lat else None,
+                    "fair": fair, "k_bid": b.yes_bid() if b else None, "k_ask": b.yes_ask() if b else None,
+                    "want": want, "resting": {n: (s.price, s.count) for n, s in self.sides.items()},
+                    "pos": self.pos.get(b.ticker, 0.0) if b else 0.0, "pnl": round(pnl, 4), "note": note})
+            if self.halted and not any(s.order_id or s.busy for s in self.sides.values()):
+                return
+
+    def fair(self, b, now):
+        if b is None or b.strike is None:
+            return None
+        off = self.offset or 0.0
+        eff = SimpleNamespace(strike=b.strike + off, close_ts=b.close_ts)
+        return fair_yes(self.rep, self.rv, eff, now, spot=self.fast.value)
+
+    async def calibrate(self, b):
+        """Fetch the strike once the market opens; measure our replica's bias against it."""
+        open_ts = int(b.close_ts - 900)
+        for _ in range(600):
+            if now_s() >= open_ts + 1:
+                if b.strike is None:
+                    try:
+                        m = (await asyncio.to_thread(rest_get, f"/markets/{b.ticker}"))["market"]
+                        if m.get("floor_strike") is not None:
+                            b.strike = float(m["floor_strike"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                if b.strike is not None:
+                    ours, n = self.rep.avg60(open_ts)
+                    if n >= 55:
+                        self.offsets.append(ours - b.strike)
+                        self.offset = statistics.median(self.offsets)
+                    self.write({"src": "calibration", "ticker": b.ticker, "strike": b.strike,
+                                "our_avg60": ours, "n": n, "offset": self.offset})
+                    print(f"calibration {b.ticker}: strike {b.strike:,.2f}, our 60s avg "
+                          f"{ours if ours is None else round(ours, 2)} (n={n}) -> bias {self.offset}", flush=True)
+                    return
+            await asyncio.sleep(1)
+
+    async def settle_later(self, b):
+        """After a market closes, book its final P&L from Kalshi's result."""
+        from .kalshi import rest_get
+        pos = self.pos.get(b.ticker, 0.0)
+        for _ in range(60):
+            await asyncio.sleep(10)
+            try:
+                m = (await asyncio.to_thread(rest_get, f"/markets/{b.ticker}"))["market"]
+            except Exception:  # noqa: BLE001
+                continue
+            if m.get("result") in ("yes", "no"):
+                payout = pos * (1.0 if m["result"] == "yes" else 0.0)
+                self.settled[b.ticker] = self.cash.get(b.ticker, 0.0) + payout
+                self.write({"src": "settle", "ticker": b.ticker, "result": m["result"],
+                            "expiration_value": m.get("expiration_value"), "pos": pos,
+                            "pnl": self.settled[b.ticker]})
+                return
+
+    # ---------------------------------------------------------------- Kalshi events
+    def on_kalshi(self, kind, feed, m, recv):
+        msg = m.get("msg", {})
+        ts = msg.get("ts_ms")
+        if ts:
+            self.kalshi_lat.append(recv * 1000 - ts)
+        if kind == "trade":
+            b = feed.books.get(msg.get("market_ticker"))
+            if b is not None:
+                self.paper_trade(b, msg)
+
+    async def private_feed(self, auth):
+        """Our fills, orders and positions (live mode)."""
+        url = WS_HOSTS["dedicated"]
+        while True:
+            try:
+                async with websockets.connect(url, additional_headers=auth.headers(), ping_interval=None,
+                                              max_size=None, open_timeout=15, close_timeout=1) as ws:
+                    await ws.send(json.dumps({"id": 1, "cmd": "subscribe",
+                                              "params": {"channels": ["fill", "user_orders"]}}))
+                    self.private_ok = True
+                    async for raw in ws:
+                        self.on_private(json.loads(raw))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("private feed: %r", e)
+            self.private_ok = False
+            await asyncio.sleep(1)
+
+    def on_private(self, m):
+        t, d = m.get("type"), m.get("msg", {})
+        if t == "fill":
+            side = d.get("book_side")
+            self.on_fill(d.get("market_ticker"), side, float(d["yes_price_dollars"]),
+                         float(d["count_fp"]), d.get("ts_ms", 0) / 1000, "live")
+            for s in self.sides.values():
+                if s.order_id == d.get("order_id"):
+                    q = float(d["count_fp"])
+                    s.count = max(s.count - q, 0.0)
+                    s.filled += q
+        elif t == "user_order":
+            for s in self.sides.values():
+                if d.get("client_order_id") == s.coid or d.get("order_id") == s.order_id:
+                    if d.get("status") in ("canceled", "executed") and not s.busy:
+                        s.coid = s.order_id = s.price = None
+                        s.count = s.filled = 0.0
+                    else:
+                        s.count = float(d.get("remaining_count_fp", s.count))
+        self.write({"src": "private", "type": t, "msg": d})
+
+
+# --------------------------------------------------------------------------
+async def status(tr, t0):
+    while True:
+        await asyncio.sleep(1)
+        try:
+            _status_line(tr)
+        except Exception as e:  # noqa: BLE001
+            print("status error:", repr(e), flush=True)
+
+
+def _status_line(tr):
+    if True:
+        b, now = tr.market or tr.kfeed.current, now_s()
+        fair = tr.fair(b, now) if b and not tr.guard_fail else None
+        ms = statistics.median(tr.order_ms) if tr.order_ms else None
+        s = tr.sides
+        print(f"{time.strftime('%H:%M:%S', time.gmtime())} {'LIVE' if tr.a.live else 'PAPER'} "
+              f"{b.ticker if b else '-'} left {(b.close_ts - now) if b else 0:5.0f}s  BRTI {tr.rep.value or 0:,.2f} "
+              f"fast {tr.fast.value or 0:,.2f}  fair {fair if fair is None else round(fair, 3)}  "
+              f"kalshi {b.yes_bid() if b else None}/{b.yes_ask() if b else None}  "
+              f"ours {s['bid'].price}/{s['ask'].price}  pos {tr.pos.get(b.ticker, 0) if b else 0:+.0f}  "
+              f"P&L ${tr.pnl(fair):+.2f}  fills {tr.fills}  order rtt {ms and round(ms)}ms  "
+              f"{'HALT: ' + '; '.join(tr.guard_fail) if tr.guard_fail else 'OK'}", flush=True)
+
+
+async def amain(args):
+    auth = KalshiAuth()
+    rest = Rest(auth)
+    books, cons = {}, constituents()
+    cf = [FEEDS[ex](cons[ex], books) for ex in cons]
+    feeds = list(cf) + [cls(cons[ex], books) for ex in cons for cls in CF_EXTRA_CONNECTIONS.get(ex, [])]
+    feeds += [cls(None, books) for classes in EXTRA_VENUES.values() for cls in classes
+              if cls.name != "hyperliquid"]
+    feeds.append(KalshiPerp(None, books, auth))
+    cf_map = {(f.name, p): f for f in cf for p in f.pairs.values()}
+    rep = BRTIReplica(books, list(cons), cf_map)
+    rv = RealizedVol()
+    fast = FastBRTI(books, LEAD)
+    tr = None
+    kfeed = KalshiFeed(auth, "shared", lambda *e: tr and tr.on_kalshi(*e))
+    tr = Trader(args, rest, kfeed, rep, fast, rv, books, [(ex, "BTC/USD") for ex in cons])
+
+    async def vol_sampler():
+        last = None
+        while True:
+            await asyncio.sleep(1 - time.time() % 1)
+            if rep.value is not None and int(time.time()) != last:
+                last = int(time.time())
+                rv.add(time.time(), rep.value)
+
+    tasks = [asyncio.create_task(f.run()) for f in feeds]
+    tasks += [asyncio.create_task(rep.run()), asyncio.create_task(kfeed.run()),
+              asyncio.create_task(vol_sampler())]
+    if args.live:
+        tasks.append(asyncio.create_task(tr.private_feed(auth)))
+    tasks.append(asyncio.create_task(status(tr, now_s())))
+    print(f"{'LIVE - REAL ORDERS' if args.live else 'PAPER - no orders sent'}: size {args.size}, "
+          f"max position {args.max_pos}, edge {args.edge}, skew {args.skew}, loss limit ${args.max_loss}, "
+          f"stop {args.stop_before}s before close, order ttl {args.ttl}s. Warming up "
+          f"{args.warmup}s (feeds + volatility)...", flush=True)
+    await asyncio.sleep(args.warmup)
+    main = asyncio.create_task(tr.run())
+    try:
+        await asyncio.wait_for(main, timeout=args.duration)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        tr.halted = tr.halted or "stopped"
+        for _ in range(3):
+            await tr.cancel_all()
+            await asyncio.sleep(0.3)
+        print(f"stopped: {tr.halted}; P&L ${tr.pnl(None):+.2f}, fills {tr.fills}", flush=True)
+        for t in tasks:
+            t.cancel()
+        await asyncio.wait(tasks, timeout=3)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--live", action="store_true", help="send REAL orders (default: paper)")
+    ap.add_argument("--size", type=float, default=1, help="contracts per order")
+    ap.add_argument("--max-pos", type=float, default=3, help="max net YES contracts either way, per market")
+    ap.add_argument("--max-loss", type=float, default=5.0, help="stop everything at this session loss ($)")
+    ap.add_argument("--edge", type=float, default=0.03, help="quote this far from fair (in $ per contract)")
+    ap.add_argument("--no-cal", action="store_true", help="quote before the first strike calibration")
+    ap.add_argument("--skew", type=float, default=0.02, help="shift quotes by this per contract held")
+    ap.add_argument("--stop-before", type=float, default=15, help="no quotes in the last N seconds")
+    ap.add_argument("--ttl", type=int, default=20, help="orders expire on Kalshi after N s unless refreshed")
+    ap.add_argument("--warmup", type=float, default=90, help="seconds of data before quoting")
+    ap.add_argument("--duration", type=float, default=3600)
+    ap.add_argument("--log", default="mm_log.jsonl")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.ERROR)
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
+    asyncio.run(amain(args))
+
+
+if __name__ == "__main__":
+    main()
