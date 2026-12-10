@@ -1366,13 +1366,13 @@ def main():
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
-    ap.add_argument("--scalp-er", type=float, default=0.6,
+    ap.add_argument("--scalp-er", type=float, default=0.5,
                     help="clean-move ratio (net / total path) needed to enter")
-    ap.add_argument("--scalp-er-exit", type=float, default=0.4,
+    ap.add_argument("--scalp-er-exit", type=float, default=0.3,
                     help="below this clean-move ratio the window is choppy: no trading, stop scalping")
     ap.add_argument("--chop-step", type=float, default=5.0,
                     help="seconds between the BRTI samples used for the clean-move ratio")
-    ap.add_argument("--chop-wait", type=float, default=20.0,
+    ap.add_argument("--chop-wait", type=float, default=5.0,
                     help="after any chop, wait this many seconds of clean movement before trading")
     ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
     ap.add_argument("--scalp-avg-trend", type=float, default=2.0,

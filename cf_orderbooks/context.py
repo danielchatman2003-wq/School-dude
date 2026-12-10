@@ -92,7 +92,7 @@ def anatomy(c):
 
 def structure(cs):
     """+1 higher highs and higher lows, -1 lower highs and lower lows, 0 neither."""
-    if len(cs) < 3:
+    if len(cs) < 2:
         return 0
     hh = all(cs[i]["h"] > cs[i - 1]["h"] for i in range(1, len(cs)))
     hl = all(cs[i]["l"] > cs[i - 1]["l"] for i in range(1, len(cs)))
@@ -192,7 +192,15 @@ class MarketContext:
         c = list(self.candles["5m"].done)[-4:]
         if len(c) < 3:
             return {"ok": False}
-        s = structure(c[-3:])
+        # trend: the last two completed 5m candles made higher highs and lows (or lower), or
+        # the 5m candle now forming has broken the previous candle's high (or low)
+        s = structure(c[-2:])
+        cur = self.candles["5m"].cur
+        if s == 0 and cur:
+            if cur["h"] > c[-1]["h"] and cur["l"] >= c[-1]["l"]:
+                s = 1
+            elif cur["l"] < c[-1]["l"] and cur["h"] <= c[-1]["h"]:
+                s = -1
         a = anatomy(c[-1])
         return {"ok": True, "trend": s, "last_dir": a["dir"], "last_body": a["body"],
                 "label": {1: "uptrend (HH/HL)", -1: "downtrend (LH/LL)", 0: "range / no clear trend"}[s]}
