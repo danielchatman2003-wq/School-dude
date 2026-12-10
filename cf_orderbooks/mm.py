@@ -299,6 +299,37 @@ class Trader:
                 return p
         return None
 
+    @staticmethod
+    def taker_fee(price):
+        """Kalshi quadratic taker fee for one contract, rounded up to the cent (makers pay 0)."""
+        return math.ceil(0.07 * price * (1 - price) * 100 - 1e-9) / 100
+
+    def book_info(self, b):
+        """Kalshi's live book with our own orders removed: best bid/ask, sizes, depth, microprice."""
+        sb, sa = self.sides["bid"], self.sides["ask"]
+        own_no = None if sa.price is None else round(1 - sa.price, 4)
+
+        def side(levels, own_p, own_q, n=3):
+            out = []
+            for p, q in reversed(levels.items()):
+                if own_p is not None and abs(p - own_p) < 1e-9:
+                    q -= own_q
+                if q > 1e-9:
+                    out.append((p, q))
+                if len(out) >= n:
+                    break
+            return out
+        bids = side(b.yes, sb.price, sb.count)
+        nos = side(b.no, own_no, sa.count)
+        asks = [(round(1 - p, 4), q) for p, q in nos]
+        k_bid, bq = bids[0] if bids else (None, 0.0)
+        k_ask, aq = asks[0] if asks else (None, 0.0)
+        micro = None
+        if k_bid is not None and k_ask is not None:
+            micro = (k_bid * aq + k_ask * bq) / (aq + bq) if aq + bq > 0 else (k_bid + k_ask) / 2
+        return {"k_bid": k_bid, "k_ask": k_ask, "bid_sz": bq, "ask_sz": aq, "micro": micro,
+                "bid_depth": sum(q for _, q in bids), "ask_depth": sum(q for _, q in asks)}
+
     def target(self, now, b, fair):
         a = self.a
         if fair is None:
@@ -309,36 +340,69 @@ class Trader:
             return None, None, "taker exit window"
         if tleft < a.stop_before and abs(inv) < 1e-9:
             return None, None, f"last {a.stop_before:.0f}s"
-        center = fair - a.skew * inv
-        # DIRECTIONAL PROTECTION: this market trends. Wider when fair is jumping around,
-        # and don't buy into a fall / sell into a rise: when fair dropped over the last
-        # `--trend-secs`, the bid steps down by that drop (and the ask up on a rise).
-        edge, trend = a.edge, 0.0
+        bk = self.book_info(b)
+        k_bid, k_ask = bk["k_bid"], bk["k_ask"]
+        self.last_book = bk
+        # ---- 1. MODEL UNCERTAINTY from volatility and time left: how much our fair value
+        # moves if our price is off by u dollars (replica error + what BTC can move before we
+        # can requote). Near the strike and near the close this is large -> quote wider.
+        sig = self.sigma.value or 0.0
+        u = math.sqrt(a.price_err ** 2 + sig ** 2 * a.horizon)
+        f_up, f_dn = self.fair(b, now, shift=u), self.fair(b, now, shift=-u)
+        unc = abs(f_up - f_dn) / 2 if f_up is not None and f_dn is not None else 0.0
+        # ---- 2. FEES: makers pay none, but a position may have to be closed as a taker
+        fee = a.fee_share * self.taker_fee(min(max(fair, 0.01), 0.99))
+        # ---- 3. how jumpy fair has been (0.5 s changes over 10 s) and the trend
+        jump, trend = 0.0, 0.0
         h = self.fair_hist
         if len(h) > 40:
             past = [f for t, f in h if now - t >= a.trend_secs]
             if past:
                 trend = fair - past[-1]
-            fs = [f for t, f in h if now - t <= 10][::10]       # 0.5 s samples
+            fs = [f for t, f in h if now - t <= 10][::10]
             if len(fs) > 4:
-                edge = max(a.edge, a.edge_vol * statistics.pstdev(
-                    [y - x for x, y in zip(fs, fs[1:])]))
+                jump = a.edge_vol * statistics.pstdev([y - x for x, y in zip(fs, fs[1:])])
+        edge = max(a.edge, fee + unc + jump)
+        # ---- THIN BOOK: few contracts near the top means few competitors -> don't sit far
+        # away where we'd never trade. Shrink the edge with depth (never below the fee).
+        depth = min(bk["bid_depth"], bk["ask_depth"])
+        liq = max(a.thin_floor, min(1.0, depth / a.thin_depth)) if a.thin_depth > 0 else 1.0
+        if liq < 1.0:
+            edge = max(fee + TICK / 2, edge * liq)
+        self.last_liq = liq
+        self.last_edge, self.last_trend, self.last_unc, self.last_fee = edge, trend, unc, fee
+        center = fair - a.skew * inv
         bid = math.floor((center - edge - a.momentum * max(-trend, 0.0)) / TICK + 1e-9) * TICK
         ask = math.ceil((center + edge + a.momentum * max(trend, 0.0)) / TICK - 1e-9) * TICK
-        self.last_edge, self.last_trend = edge, trend
-        sb, sa = self.sides["bid"], self.sides["ask"]
-        k_bid = self._best_ex(b.yes, sb.price, sb.count, True)
-        no_best = self._best_ex(b.no, None if sa.price is None else round(1 - sa.price, 4), sa.count, True)
-        k_ask = round(1 - no_best, 4) if no_best is not None else None
-        # EXITS: the side that closes our position is priced at fair (no edge needed)
+        # ---- 4. LIQUIDITY: don't pay more than needed. If our limit is better than Kalshi's
+        # best, sit one tick better than it (or join it when the spread is one tick).
+        if k_bid is not None and k_ask is not None:
+            room = k_ask - k_bid > TICK + 1e-9
+            if bid > k_bid:
+                bid = min(bid, k_bid + TICK if room else k_bid)
+            if ask < k_ask:
+                ask = max(ask, k_ask - TICK if room else k_ask)
+        # thin book: keep an opening quote at most --max-behind ticks behind Kalshi's best,
+        # as long as it still keeps the fee away from fair
+        if liq < 1.0 and k_bid is not None and k_ask is not None:
+            if bid < k_bid - a.max_behind * TICK and k_bid - a.max_behind * TICK <= fair - fee:
+                bid = k_bid - a.max_behind * TICK
+            if ask > k_ask + a.max_behind * TICK and k_ask + a.max_behind * TICK >= fair + fee:
+                ask = k_ask + a.max_behind * TICK
+        # ---- 5. EXITS: the closing side goes no worse than fair; it asks for more (up to
+        # the uncertainty) when Kalshi's book leaves room for it
+        fair_up = math.ceil((fair + a.exit_edge) / TICK - 1e-9) * TICK
+        fair_dn = math.floor((fair - a.exit_edge) / TICK + 1e-9) * TICK
         if inv > 0:
-            ask = min(ask, math.ceil((fair + a.exit_edge) / TICK - 1e-9) * TICK)
+            ask = fair_up
+            if k_ask is not None and k_ask - TICK > ask:
+                ask = min(k_ask - TICK, math.ceil((fair + unc) / TICK - 1e-9) * TICK)
         elif inv < 0:
-            bid = max(bid, math.floor((fair - a.exit_edge) / TICK + 1e-9) * TICK)
+            bid = fair_dn
+            if k_bid is not None and k_bid + TICK < bid:
+                bid = max(k_bid + TICK, math.floor((fair - unc) / TICK + 1e-9) * TICK)
         note = ""
         if tleft < a.flatten_before:
-            # closing phase: no new risk; work the exit at Kalshi's best price (one tick
-            # inside the spread when there is room), still post-only
             note = "flattening"
             if inv > 0 and k_ask is not None:
                 bid, ask = None, (max(k_ask - TICK, (k_bid or 0) + TICK) if k_ask - (k_bid or 0) > TICK + 1e-9
@@ -348,32 +412,48 @@ class Trader:
                                   else k_bid)
             else:
                 return None, None, "flat: no new positions near close"
-        # ONE SIDE AT A TIME: holding YES -> only sell it; holding NO (short YES) -> only buy
-        # back; flat -> only the side our model favours (buy if fair is above Kalshi's mid,
-        # sell if below). Never a resting buy and sell together.
+        # ---- 6. ONE SIDE AT A TIME: holding -> only the closing side; flat -> only the side
+        # our model favours against Kalshi's size-weighted (micro) price
         if a.one_side and note != "flattening":
             if inv > 1e-9:
                 bid = None
             elif inv < -1e-9:
                 ask = None
-            elif k_bid is not None and k_ask is not None:
-                if fair >= (k_bid + k_ask) / 2:
+            elif bk["micro"] is not None:
+                if fair >= bk["micro"]:
                     ask = None
                 else:
                     bid = None
-        # never cross Kalshi's book (own orders excluded): stay post-only makers
+        # never cross Kalshi's book: stay post-only makers
         if bid is not None and k_ask is not None and bid >= k_ask:
             bid = k_ask - TICK
         if ask is not None and k_bid is not None and ask <= k_bid:
             ask = k_bid + TICK
         bid = round(bid, 2) if bid is not None else None
         ask = round(ask, 2) if ask is not None else None
-        # opening sides only inside 0.10-0.90; a closing side may go 0.01-0.99
         if bid is not None and (inv >= a.max_pos or not (0.10 if inv >= 0 else 0.01) <= bid <= (0.90 if inv >= 0 else 0.99)):
             bid = None
         if ask is not None and (inv <= -a.max_pos or not (0.10 if inv <= 0 else 0.01) <= ask <= (0.90 if inv <= 0 else 0.99)):
             ask = None
         return bid, ask, note
+
+    def take_exit(self, now, b, fair):
+        """Close a position against Kalshi's book when its price beats our fair value by more
+        than the taker fee + a margin (uses the liquidity that is there)."""
+        a = self.a
+        inv = self.pos.get(b.ticker, 0.0)
+        if abs(inv) < 1e-9 or fair is None or self.exiting or now < self.exit_retry:
+            return None
+        bk = getattr(self, "last_book", None) or self.book_info(b)
+        if inv > 0 and bk["k_bid"] is not None:
+            p = bk["k_bid"]
+            if p - self.taker_fee(p) >= fair + a.take_edge:
+                return p
+        if inv < 0 and bk["k_ask"] is not None:
+            p = bk["k_ask"]
+            if p + self.taker_fee(p) <= fair - a.take_edge:
+                return p
+        return None
 
     # ---------------------------------------------------------------- orders
     async def _call(self, side, method, path, body=None, query=""):
@@ -482,7 +562,7 @@ class Trader:
             elif abs(price - s.price) > 1e-9 or s.expires - now < a.ttl / 2:
                 asyncio.create_task(self.amend(s, b.ticker, price))
 
-    async def taker_exit(self, b):
+    async def taker_exit(self, b, why="close"):
         """Close the whole position now with an immediate-or-cancel order at Kalshi's best price."""
         self.exiting = True
         try:
@@ -502,7 +582,7 @@ class Trader:
                 "ticker": b.ticker, "client_order_id": f"mmx-{uuid.uuid4().hex[:20]}", "side": side,
                 "count": f"{n:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
                 "reduce_only": True, "self_trade_prevention_type": "maker"})
-            print(f"EXIT {b.ticker}: {side} {n:g} @ {price} -> status {st}, filled {p.get('fill_count')}", flush=True)
+            print(f"EXIT ({why}) {b.ticker}: {side} {n:g} @ {price} -> status {st}, filled {p.get('fill_count')}", flush=True)
             # fills arrive on the private feed; if nothing filled, try again shortly
         finally:
             self.exit_retry = now_s() + 1.0
@@ -575,7 +655,10 @@ class Trader:
             if b is not None and b.close_ts - now < a.taker_before and b.close_ts > now + 1 \
                     and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and now - b.last_recv < 3 \
                     and not self.exiting and now >= self.exit_retry:
-                asyncio.create_task(self.taker_exit(b))
+                asyncio.create_task(self.taker_exit(b, "close"))
+            elif b is not None and not self.guard_fail and a.take_exits \
+                    and self.take_exit(now, b, fair) is not None:
+                asyncio.create_task(self.taker_exit(b, "kalshi pays above fair"))
             self.decisions += 1
             if self.decisions % 2 == 0 or bad:   # log at 10 Hz
                 lead_ages = [now - self.books[k].last_ts for k in LEAD if k in self.books]
@@ -593,10 +676,10 @@ class Trader:
             if self.halted and not any(s.order_id or s.busy for s in self.sides.values()):
                 return
 
-    def fair(self, b, now):
+    def fair(self, b, now, shift=0.0):
         if b is None or b.strike is None:
             return None
-        off = self.offset or 0.0
+        off = (self.offset or 0.0) - shift
         if self.a.model == "user":
             close = int(b.close_ts)
             locked = [self.rep.per_second[s] - off for s in range(close - 59, min(int(now), close) + 1)
@@ -729,6 +812,13 @@ def _status_line(tr):
             print(f"   MODEL  price {tr.fast.value - off:,.2f}  strike {b.strike:,.2f}  distance {dist:+.2f}  "
                   f"sigma1s ${sig:.2f}  sd to close ${sd:.2f}  Z {dist / sd:+.2f}  "
                   f"P(YES) {fair * 100 if fair is not None else float('nan'):.1f}%", flush=True)
+        bk = getattr(tr, "last_book", None)
+        if bk and bk["k_bid"] is not None and bk["k_ask"] is not None:
+            print(f"   QUOTE  edge {getattr(tr, 'last_edge', 0) * 100:.1f}c = fee {getattr(tr, 'last_fee', 0) * 100:.1f}c"
+                  f" + vol/time {getattr(tr, 'last_unc', 0) * 100:.1f}c (+jumps; min {tr.a.edge * 100:.0f}c)"
+                  f" liquidity x{getattr(tr, 'last_liq', 1):.2f}"
+                  f"   kalshi {bk['k_bid']:.3f} x{bk['bid_sz']:.0f} / {bk['k_ask']:.3f} x{bk['ask_sz']:.0f}"
+                  f"  depth3 {bk['bid_depth']:.0f}/{bk['ask_depth']:.0f}  micro {bk['micro']:.3f}", flush=True)
         ms = statistics.median(tr.order_ms) if tr.order_ms else None
         s = tr.sides
         print(f"{time.strftime('%H:%M:%S', time.gmtime())} {'LIVE' if tr.a.live else 'PAPER'} "
@@ -812,7 +902,19 @@ def main():
     ap.add_argument("--size", type=float, default=1, help="contracts per order")
     ap.add_argument("--max-pos", type=float, default=3, help="max net YES contracts either way, per market")
     ap.add_argument("--max-loss", type=float, default=5.0, help="stop everything at this session loss ($)")
-    ap.add_argument("--edge", type=float, default=0.03, help="quote this far from fair (in $ per contract)")
+    ap.add_argument("--edge", type=float, default=0.02, help="minimum distance from fair when opening ($)")
+    ap.add_argument("--price-err", type=float, default=1.0, help="$ error of our BTC price vs settlement")
+    ap.add_argument("--horizon", type=float, default=2.0, help="seconds BTC can move before we requote")
+    ap.add_argument("--fee-share", type=float, default=0.5,
+                    help="part of the taker fee charged to each opening quote (chance of a taker exit)")
+    ap.add_argument("--take-edge", type=float, default=0.01,
+                    help="close by taking Kalshi's price when it beats fair by fee + this")
+    ap.add_argument("--thin-depth", type=float, default=200,
+                    help="contracts in Kalshi's top 3 levels below which the book counts as thin")
+    ap.add_argument("--thin-floor", type=float, default=0.3, help="smallest edge multiplier in a thin book")
+    ap.add_argument("--max-behind", type=int, default=1,
+                    help="thin book: opening quotes at most this many ticks behind Kalshi's best")
+    ap.add_argument("--no-take-exits", dest="take_exits", action="store_false")
     ap.add_argument("--model", choices=["user", "old"], default="user",
                     help="user: Phi(Z) with EWMA 1-second vol (default); old: realized-vol model")
     ap.add_argument("--no-cal", action="store_true", help="quote before the first strike calibration")
