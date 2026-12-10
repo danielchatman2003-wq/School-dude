@@ -124,3 +124,23 @@ Each feed reconnects automatically and rebuilds its book from a fresh snapshot.
 For the lowest latency, run it on a machine close to the exchanges (most run in
 AWS us-east-1 / London / Tokyo) with `orjson` and `uvloop` installed (in
 `requirements.txt`; uvloop isn't available on Windows).
+
+## Kalshi 15-minute BTC market vs BRTI (read-only)
+
+`cf_orderbooks/brti.py` rebuilds the CME CF Bitcoin Real Time Index (BRTI) every
+200 ms from the 7 constituent books, following the published methodology.
+`cf_orderbooks/kalshi.py` streams Kalshi's authenticated WebSocket (order book,
+ticker and trades) for the open `KXBTC15M` markets. It never places orders.
+
+```bash
+export KALSHI_API_KEY_ID=...                 # your key id
+export KALSHI_PRIVATE_KEY_PATH=/path/to.key  # never commit this file
+python -m cf_orderbooks.kalshi_test --duration 300 --log kalshi.jsonl
+```
+
+The test streams all 12 books (CF venues plus Binance, Bybit, Deribit), builds a
+FAST BRTI from the lead venues (each corrected for its basis to BRTI), prices the
+YES contract off both BRTI and FAST BRTI, and prints a speed report: Kalshi host
+race and latency, how late Kalshi's own BRTI series arrives, replica accuracy,
+and a lead table of how far each venue leads BRTI and Kalshi's YES price.
+`--lead venue:pair ...` picks the books used for FAST BRTI.

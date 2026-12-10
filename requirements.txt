@@ -2,3 +2,5 @@ websockets>=15
 sortedcontainers>=2.4
 orjson>=3.9
 uvloop>=0.19; sys_platform != "win32"
+numpy>=2
+cryptography>=42
