@@ -156,7 +156,11 @@ class KalshiFeed:
             # re-pick when the current market is closing, or when none was open at the
             # last look (the next market opens exactly when the previous one closes)
             if self.current is None or time.time() >= self.current.close_ts - 1:
-                tickers = await self._pick_markets()
+                try:
+                    tickers = await self._pick_markets()
+                except Exception as e:  # noqa: BLE001 - REST hiccup: try again in 2 s
+                    print(f"kalshi market list failed: {e!r}", flush=True)
+                    continue
                 new = [t for t in tickers if t not in self.subscribed]
                 if new:
                     # a repeated subscribe adds markets to the existing subscriptions
