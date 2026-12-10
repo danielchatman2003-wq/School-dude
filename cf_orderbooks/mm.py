@@ -223,6 +223,8 @@ class Trader:
         self.entering = False
         self.next_entry = 0.0
         self.scalp_dir = 0      # +1 rode a rise (long YES), -1 rode a fall (short YES)
+        self.scalp_want = None  # (direction, until_ts): rest a maker entry while the move lasts
+        self.scalp_peak = None  # best BRTI since entry (for the reversal exit)
         self.last_signal = ""
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
@@ -295,6 +297,8 @@ class Trader:
             self.held.pop(ticker, None)
         elif abs(before) < 1e-9 or (before > 0) != (self.pos[ticker] > 0):
             self.held[ticker] = (now_s(), price)
+            self.scalp_peak = None
+            self.scalp_want = None
         self.cash[ticker] = self.cash.get(ticker, 0.0) - sgn * price * count
         self.fills += 1
         self.write({"src": "fill", "mode": source, "ticker": ticker, "side": book_side,
@@ -360,14 +364,25 @@ class Trader:
             # SCALP: no resting entry quotes. Holding -> one tight take-profit order only.
             hs = self.held.get(b.ticker)
             if abs(inv) < 1e-9 or not hs:
+                w = self.scalp_want
+                rb, ra = b.yes_bid(), b.yes_ask()     # raw book, our own order included
+                if w and now < w[1] and rb is not None and ra is not None:
+                    k_bid, k_ask = rb, ra
+                    # MAKER ENTRY in the move's direction: join Kalshi's best bid (buy YES)
+                    # or best ask (buy NO = sell YES)
+                    if w[0] > 0:
+                        return round(k_bid, 3), None, "scalp: maker entry (buy YES)"
+                    return None, round(k_ask, 3), "scalp: maker entry (buy NO)"
                 return None, None, "scalp: waiting for a clear move"
             entry = hs[1]
+            # target: 2c at first, 1c once we've held for --scalp-tp-step seconds
+            tp_d = a.scalp_tp if now - hs[0] < a.scalp_tp_step else min(a.scalp_tp, 0.01)
             if inv > 0:
-                tp = round(entry + a.scalp_tp, 2)
+                tp = round(entry + tp_d, 2)
                 if k_bid is not None and tp <= k_bid:
                     tp = round(k_bid + TICK, 2)
                 return None, (tp if tp <= 0.99 else None), "scalp: take-profit"
-            tp = round(entry - a.scalp_tp, 2)
+            tp = round(entry - tp_d, 2)
             if k_ask is not None and tp >= k_ask:
                 tp = round(k_ask - TICK, 2)
             return (tp if tp >= 0.01 else None), None, "scalp: take-profit"
@@ -572,9 +587,18 @@ class Trader:
         """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
         opened, entry = self.held[b.ticker]
         inv = self.pos.get(b.ticker, 0.0)
-        if self.a.strategy == "scalp":      # only the user's exits: move died, or window ending
-            if now - opened > self.a.scalp_grace and self.scalp_stalled(now):
-                return f"move died/reversed ({self.a.scalp_stall:g}s)"
+        if self.a.strategy == "scalp":      # only the user's exits: move reversed, or window ending
+            p_now, sig = self.rep.value, self.sigma.value
+            if p_now is not None and sig:
+                d = self.scalp_dir or (1 if inv > 0 else -1)
+                if self.scalp_peak is None or (p_now - self.scalp_peak) * d > 0:
+                    self.scalp_peak = p_now
+                give_back = (self.scalp_peak - p_now) * d
+                need = self.a.scalp_rev_k * sig * math.sqrt(self.a.scalp_window)
+                if give_back >= need:
+                    return f"move reversed: BRTI gave back ${give_back:.2f} from its best (limit {need:.2f})"
+            if now - opened > self.a.scalp_max_hold:
+                return f"held {now - opened:.0f}s"
             if b.close_ts - now < self.a.taker_before:
                 return "window ending"
             return None
@@ -817,7 +841,13 @@ class Trader:
                     and now >= self.next_entry and now >= self.exit_retry:
                 d = self.scalp_signal(now, b)
                 if d:
-                    asyncio.create_task(self.taker_entry(b, d, self.last_signal))
+                    if not self.scalp_want or self.scalp_want[0] != d:
+                        print(f"SCALP SIGNAL {'UP -> resting buy YES at bid' if d > 0 else 'DOWN -> resting buy NO at ask'}"
+                              f" ({self.last_signal})", flush=True)
+                    self.scalp_want = (d, now + a.scalp_entry_ttl)
+                    self.scalp_dir = d
+                elif self.scalp_want and now >= self.scalp_want[1]:
+                    self.scalp_want = None
             elif b is not None and not self.guard_fail and a.take_exits \
                     and self.take_exit(now, b, fair) is not None:
                 asyncio.create_task(self.taker_exit(b, "kalshi pays above fair"))
@@ -1081,9 +1111,15 @@ def main():
     ap.add_argument("--scalp-k", type=float, default=2.0, help="move must be k x BRTI's normal move")
     ap.add_argument("--scalp-consistency", type=float, default=0.6,
                     help="share of 0.2 s steps going the move's way (size behind it, not one print)")
-    ap.add_argument("--scalp-tp", type=float, default=0.01, help="resting sell this far above entry (1c or 2c)")
-    ap.add_argument("--scalp-stall", type=float, default=1.0, help="get out if BRTI makes no progress over N s")
-    ap.add_argument("--scalp-grace", type=float, default=0.5, help="seconds after entry before the stall check")
+    ap.add_argument("--scalp-tp", type=float, default=0.02, help="resting sell this far above entry")
+    ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
+    ap.add_argument("--scalp-entry-ttl", type=float, default=3.0,
+                    help="the maker entry rests this long after the last signal, then is cancelled")
+    ap.add_argument("--scalp-rev-k", type=float, default=1.0,
+                    help="exit when BRTI gives back k x its normal 3 s move from its best since entry")
+    ap.add_argument("--scalp-max-hold", type=float, default=60, help="never hold a scalp longer than N s")
+    ap.add_argument("--scalp-stall", type=float, default=1.0, help=argparse.SUPPRESS)
+    ap.add_argument("--scalp-grace", type=float, default=0.5, help=argparse.SUPPRESS)
     ap.add_argument("--scalp-min-time", type=float, default=90, help="no entries in the last N seconds")
     ap.add_argument("--scalp-cooldown", type=float, default=2.0, help="seconds between scalps")
     ap.add_argument("--hold-soft", type=float, default=8,
