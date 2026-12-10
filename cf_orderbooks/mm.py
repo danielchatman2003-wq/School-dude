@@ -567,15 +567,32 @@ class Trader:
         spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
         cd, cdesc = self.candle_setup(now)
         self.last_candle = (cd, cdesc)
-        # CHOP: the window is choppy when the clean-move ratio is under --scalp-er-exit;
-        # entries also need the window clean (>= --scalp-er) AND no chop in the last
-        # --chop-wait seconds
-        chop_now = er < a.scalp_er_exit
+        # CHOP (user's definition): up and down are fighting with no clear direction.
+        #  (1) BRTI keeps crossing the price to beat: above the strike, then below, then
+        #      above again (>= --chop-cross crossings in --chop-window s, $--chop-band deadband)
+        #  (2) or it flips every second: up one second, down the next
+        #      (>= --chop-flips direction flips among the last 10 one-second moves)
+        # A clean move up or down, even a big one, is NOT chop.
+        rel = [p - (self.offset or 0.0) - b.strike
+               for t, p in self.brti_hist if now - t <= a.chop_window][::20]   # 1 s samples
+        crosses, side = 0, 0
+        for x in rel:
+            s_ = 1 if x > a.chop_band else (-1 if x < -a.chop_band else 0)
+            if s_ and side and s_ != side:
+                crosses += 1
+            if s_:
+                side = s_
+        secs = [p for t, p in self.brti_hist if now - t <= 11][::20]
+        moves = [y - x for x, y in zip(secs, secs[1:]) if abs(y - x) > 0.25]
+        flips = sum(1 for x, y in zip(moves, moves[1:]) if x * y < 0)
+        chop_now = crosses >= a.chop_cross or flips >= a.chop_flips
         if chop_now:
             self.last_chop = now
         state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
         chop_recent = now - getattr(self, "last_chop", -1e9) < a.chop_wait
-        self.last_signal = (f"{state}  candles: {cdesc}\n          BRTI {net:+.2f}$/{a.scalp_regime:g}s  clean {er:.0%} (need {a.scalp_er:.0%})"
+        self.last_signal = (f"{state}  strike crosses {crosses}/{a.chop_window:g}s (chop at {a.chop_cross})"
+                            f"  1s flips {flips}/{len(moves)} (chop at {a.chop_flips})  candles: {cdesc}"
+                            f"\n          BRTI {net:+.2f}$/{a.scalp_regime:g}s (need {a.scalp_trend:g})  clean {er:.0%}"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
@@ -585,7 +602,7 @@ class Trader:
         if chop_recent:
             self.last_signal = f"CHOP in the last {a.chop_wait:.0f}s - not trading  " + self.last_signal
             return 0
-        if er < a.scalp_er or abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
+        if abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
                 or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         ok, why = self.context_ok(d, p_now, b)
@@ -1366,6 +1383,14 @@ def main():
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
+    ap.add_argument("--chop-window", type=float, default=60.0,
+                    help="chop: look-back for strike crossings (s)")
+    ap.add_argument("--chop-band", type=float, default=2.0,
+                    help="chop: deadband around the strike ($)")
+    ap.add_argument("--chop-cross", type=int, default=2,
+                    help="chop: strike crossings in the window that mean chop")
+    ap.add_argument("--chop-flips", type=int, default=6,
+                    help="chop: up/down flips among the last 10 one-second moves that mean chop")
     ap.add_argument("--scalp-er", type=float, default=0.5,
                     help="clean-move ratio (net / total path) needed to enter")
     ap.add_argument("--scalp-er-exit", type=float, default=0.3,
