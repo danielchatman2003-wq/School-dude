@@ -22,6 +22,7 @@ import json
 import urllib.error
 import urllib.request
 
+from . import vol
 from .feeds import Feed, Resync
 
 UA = {"User-Agent": "cf-orderbooks"}
@@ -352,6 +353,9 @@ class Deribit(Feed):
                                   "params": {"channels": [self.channel]}}))
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "public/subscribe",
                                   "params": {"channels": [self.trade_channel]}}))
+        # DVOL: Deribit's 30-day BTC implied volatility index (updates every second)
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": 5, "method": "public/subscribe",
+                                  "params": {"channels": ["deribit_volatility_index.btc_usd"]}}))
 
     async def handle(self, ws, m):
         if m.get("id") == 2:
@@ -374,6 +378,10 @@ class Deribit(Feed):
                 await ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "public/test", "params": {}}))
             return
         if method != "subscription":
+            return
+        if m["params"]["channel"].startswith("deribit_volatility_index."):
+            d = m["params"]["data"]
+            vol.IMPLIED["DVOL"] = (d["volatility"], d["timestamp"] / 1000)
             return
         if m["params"]["channel"].startswith("trades."):
             # amount is USD notional (same unit as the book); direction = taker side

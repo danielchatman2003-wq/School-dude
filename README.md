@@ -76,6 +76,24 @@ venue allows it), normalised to one format and written with `--trades FILE`:
 | Bybit | `publicTrade` |
 | Deribit | `trades.BTC-PERPETUAL.raw` |
 
+## Volatility and $ per second
+
+Recomputed every second from the live books (mid price sampled once a second),
+annualized on a 24/7 calendar, in % (same convention as Deribit DVOL):
+
+- **LIVE VOL**: exponentially weighted realized vol of 1-second returns, 30 s half-life, so it reacts within seconds.
+- **rv 1m / 5m / 15m**: realized vol over fixed windows (computed over the time covered until a window fills).
+- **σ $/s**: the 1-sigma expected price move per second in dollars, `mid × live vol / √(seconds per year)`.
+- **CF composite**: the same measures on the median mid of the CF constituents' BTC/USD books.
+- **Implied vol**: Deribit's DVOL (30-day BTC implied vol) from Deribit's public feed, with the implied − realized spread.
+- **$/s traded**: notional traded per second (1-minute average) per venue and in total, with the taker-buy share.
+
+`--vol vol.jsonl` writes, every second, one line per book (and the composite) with
+`mid, live_vol, sigma_per_s, sigma_per_min, rv_1m, rv_5m, rv_15m`, plus a DVOL line.
+
+1-second sampling picks up bid/ask bounce, so wide-spread or slow venues (Gemini,
+LMAX) read higher than the rest; the composite is the steadier number.
+
 ## Run
 
 ```bash
@@ -92,6 +110,7 @@ Options:
 - `--exchanges kraken binance deribit`: only some venues.
 - `--cf-only`: only the 7 CF constituents.
 - `--jsonl books.jsonl --levels 25`: append a snapshot of every book (top N levels per side) each `--interval` seconds (default 0.1 s; also the screen refresh rate).
+- `--vol vol.jsonl`: live vol, realized vol and $ move per second for every book, every second.
 - `--trades trades.jsonl`: write every trade from every venue as it arrives.
 - `--ticks ticks.jsonl`: write **every** book update the moment it arrives (best bid/ask by default; `--tick-levels 10` for more depth). Each line has `recv_ts` (local) and `exch_ts` (exchange timestamp, when the feed sends one).
 - `--duration 60`: stop after 60 s.

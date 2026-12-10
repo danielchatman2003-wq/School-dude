@@ -7,6 +7,7 @@
     python -m cf_orderbooks --ticks ticks.jsonl          # every single book update
     python -m cf_orderbooks --ticks ticks.jsonl --tick-levels 10 --quiet
     python -m cf_orderbooks --trades trades.jsonl        # every trade, every venue
+    python -m cf_orderbooks --vol vol.jsonl              # live vol for every book, every second
     python -m cf_orderbooks --cf-only                    # just the 7 CF constituents
     python -m cf_orderbooks --exchanges binance bybit deribit
 """
@@ -20,6 +21,7 @@ import time
 
 from .constituents import constituents
 from . import trades as trades_mod
+from . import vol as vol_mod
 from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
 from .feeds_extra import EXTRA_VENUES
 
@@ -60,13 +62,70 @@ def latencies(books):
     return _lat
 
 
+def _pct(x, w):
+    return f"{x:>{w}.1f}" if x is not None else f"{'-':>{w}}"
+
+
+def vol_cols(k, now):
+    r = vol_mod.RV.get(k)
+    if r is None:
+        return f"{'-':>8} {'-':>6} {'-':>6} {'-':>6} {'-':>7}"
+    sig = r.dollar_sigma(1)
+    return (f"{_pct(r.live(), 8)} {_pct(r.rv(60, now), 6)} "
+            f"{_pct(r.rv(300, now), 6)} {_pct(r.rv(900, now), 6)} "
+            f"{f'{sig:.2f}' if sig is not None else '-':>7}")
+
+
+def vol_summary(now):
+    """Headline volatility lines (annualized %)."""
+    out = []
+    c = vol_mod.RV.get(vol_mod.COMPOSITE)
+    if c is not None:
+        out.append(f"BTC VOL (CF composite mid, realized, annualized %):  LIVE {_pct(c.live(), 5).strip()}  |  "
+                   f"1m {_pct(c.rv(60, now), 5).strip()}  |  5m {_pct(c.rv(300, now), 5).strip()}  |  "
+                   f"15m {_pct(c.rv(900, now), 5).strip()}")
+        s1, s60 = c.dollar_sigma(1), c.dollar_sigma(60)
+        if s1 is not None:
+            out.append(f"BTC $ MOVE (1-sigma, from live vol):  ±${s1:,.2f} per second  |  "
+                       f"±${s60:,.2f} per minute  |  ±${c.dollar_sigma(3600):,.0f} per hour")
+    d = vol_mod.IMPLIED.get("DVOL")
+    if d is not None:
+        line = f"BTC IMPLIED VOL (Deribit DVOL, 30-day):  {d[0]:.2f}  ({now - d[1]:.1f}s ago)"
+        if c is not None and c.rv(900, now) is not None:
+            line += f"  |  implied - realized 15m: {d[0] - c.rv(900, now):+.1f} vol pts"
+        out.append(line)
+    return out
+
+
 def trade_cols(k, now):
     t = trades_mod.TRADES.get(k)
     if t is None or t.last_price is None:
-        return f"{'-':>12} {'-':>4} {'0':>6} {'-':>11} {'-':>11}"
-    n, buy, sell = t.rolling(now)
+        return f"{'-':>12} {'-':>4} {'0':>6} {'-':>11} {'-':>6}"
+    n, _, _ = t.rolling(now)
+    per_s, buy_share = t.flow(now)
     side = {"buy": "B", "sell": "S"}.get(t.last_side, "?")
-    return f"{t.last_price:>12g} {side:>4} {n:>6} {buy:>11.4f} {sell:>11.4f}"
+    return (f"{t.last_price:>12g} {side:>4} {n:>6} {f'{per_s:,.0f}':>11} "
+            f"{f'{buy_share * 100:.0f}' if buy_share is not None else '-':>6}")
+
+
+def flow_summary(now):
+    """Total traded per second across venues, by quote currency."""
+    tot = {}
+    for (ex, pair), t in trades_mod.TRADES.items():
+        per_s, _ = t.flow(now)
+        ccy = "EUR" if pair.endswith("EUR") else "USD"  # USD + USDT + Deribit USD perp
+        tot.setdefault(ccy, {"all": 0.0, "cf": 0.0})
+        tot[ccy]["all"] += per_s
+        if ex in FEEDS:
+            tot[ccy]["cf"] += per_s
+    out = []
+    if "USD" in tot:
+        u = tot["USD"]
+        out.append(f"BTC $ TRADED (1-min avg):  ${u['all']:,.0f}/s all venues (USD+USDT)  |  "
+                   f"${u['cf']:,.0f}/s CF constituents  |  ${u['all'] * 60:,.0f}/min")
+    if "EUR" in tot:
+        out.append(f"BTC € TRADED (1-min avg):  €{tot['EUR']['all']:,.0f}/s")
+    return out
 
 
 def render(feeds, books):
@@ -75,8 +134,9 @@ def render(feeds, books):
     lat = latencies(books)
     rows = []
     hdr = f"{'exchange':<10} {'pair':<8} {'bid':>12} {'ask':>12} {'spread':>9} {'bps':>6} " \
-          f"{'bid lvls':>8} {'ask lvls':>8} {'upd/s':>7} {'age ms':>7} {'lat ms':>7} " \
-          f"{'last trade':>12} {'side':>4} {'trd/1m':>6} {'buy vol 1m':>11} {'sell vol 1m':>11}  status"
+          f"{'levels':>11} {'upd/s':>7} {'age ms':>6} {'lat ms':>6} " \
+          f"{'LIVE VOL':>8} {'rv 1m':>6} {'rv 5m':>6} {'rv 15m':>6} {'σ $/s':>7} " \
+          f"{'last trade':>12} {'side':>4} {'trd/1m':>6} {'$/s traded':>11} {'buy %':>6}  status"
     rows.append(hdr)
     rows.append("-" * len(hdr))
     for k, b in sorted(books.items()):
@@ -91,9 +151,10 @@ def render(feeds, books):
             f"{bb if bb else '-':>12} {ba if ba else '-':>12} "
             f"{f'{spread:.2f}' if spread is not None else '-':>9} "
             f"{f'{bps:.2f}' if bps is not None else '-':>6} "
-            f"{len(b.bids):>8} {len(b.asks):>8} {rate[(ex, pair)]:>7.1f} "
-            f"{f'{(now - b.last_ts) * 1000:.0f}' if b.last_ts else '-':>7} "
-            f"{f'{lat[k]:.0f}' if lat.get(k) is not None else '-':>7} "
+            f"{f'{len(b.bids)}/{len(b.asks)}':>11} {rate[(ex, pair)]:>7.1f} "
+            f"{f'{(now - b.last_ts) * 1000:.0f}' if b.last_ts else '-':>6} "
+            f"{f'{lat[k]:.0f}' if lat.get(k) is not None else '-':>6} "
+            f"{vol_cols(k, now)} "
             f"{trade_cols(k, now)}  {status}"
         )
     # consolidated view across the CF constituents' BTC/USD books
@@ -105,6 +166,8 @@ def render(feeds, books):
         rows.append(f"BTC/USD best bid {hb.best_bid()} @ {hb.exchange}  |  "
                     f"best ask {la.best_ask()} @ {la.exchange}  |  "
                     f"{len(usd)}/{sum(1 for k in books if k[1] == 'BTC/USD')} venues live")
+    rows.extend(vol_summary(now))
+    rows.extend(flow_summary(now))
     return "\n".join(rows)
 
 
@@ -121,6 +184,8 @@ async def main():
     ap.add_argument("--ticks", help="append EVERY book update to this JSON-lines file (as it happens)")
     ap.add_argument("--tick-levels", type=int, default=1,
                     help="levels per side in each --ticks line (default 1 = best bid/ask)")
+    ap.add_argument("--vol", help="append live/realized vol for every book (+ CF composite and DVOL) "
+                                  "to this JSON-lines file every second")
     ap.add_argument("--trades", help="append EVERY trade from every venue to this JSON-lines file")
     ap.add_argument("--duration", type=float, help="stop after N seconds")
     ap.add_argument("--quiet", action="store_true", help="don't print the table")
@@ -158,6 +223,9 @@ async def main():
     if trade_out:
         trades_mod.SINK = lambda rec: trade_out.write(dumps(rec) + "\n")
     tasks = [asyncio.create_task(f.run()) for f in feed_list]
+    vol_out = open(args.vol, "a", buffering=1 << 16) if args.vol else None
+    tasks.append(asyncio.create_task(vol_mod.sampler(
+        books, set(FEEDS), (lambda rec: vol_out.write(dumps(rec) + "\n")) if vol_out else None)))
     out = open(args.jsonl, "a") if args.jsonl else None
     start = time.time()
     tty = sys.stdout.isatty()
@@ -182,6 +250,8 @@ async def main():
                 ticks.flush()
             if trade_out:
                 trade_out.flush()
+            if vol_out:
+                vol_out.flush()
     finally:
         if tty and not args.quiet:
             sys.stdout.write("\033[?25h\n")
@@ -194,6 +264,8 @@ async def main():
             ticks.close()
         if trade_out:
             trade_out.close()
+        if vol_out:
+            vol_out.close()
 
 
 if __name__ == "__main__":
