@@ -219,7 +219,9 @@ class Trader:
         self.exit_retry = 0.0
         self.held = {}          # ticker -> (opened_ts, entry price)
         self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
-        self.brti_hist = deque(maxlen=600)  # (ts, our BRTI) every 50 ms
+        self.brti_hist = deque(maxlen=600)  # (ts, our BRTI) every 50 ms, last 30 s
+        self.venue_hist = {k: deque(maxlen=600) for k in LEAD}   # (ts, mid) per lead exchange
+        self.sigma_hist = deque(maxlen=900)  # sigma1s once a second, last 15 min
         self.entering = False
         self.next_entry = 0.0
         self.scalp_dir = 0      # +1 rode a rise (long YES), -1 rode a fall (short YES)
@@ -539,15 +541,41 @@ class Trader:
         steps = [y - x for x, y in zip(pts, pts[1:]) if y != x]
         share = sum(1 for x in steps if x * d > 0) / len(steps) if steps else 0.0
         sec = int(now)
-        avg_now, _ = self.rep.avg60(sec)
-        avg_then, _ = self.rep.avg60(sec - max(int(a.scalp_window), 1))
+        avg_now, n_now = self.rep.avg60(sec)
+        avg_then, n_then = self.rep.avg60(sec - max(int(a.scalp_window), 1))
+        if n_now < 60 or n_then < 60:       # the setup needs a full 60-RTI average
+            self.last_signal = f"60-RTI average not full yet ({n_now}/60 seconds)"
+            return 0
         avg_move = (avg_now - avg_then) if avg_now is not None and avg_then is not None else 0.0
         k_bid, k_ask = b.yes_bid(), b.yes_ask()
         spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
         self.last_signal = (f"BRTI {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  same-way steps {share:.0%}"
-                            f"  last 0.5s {p_now - p_last:+.2f}  60s avg {avg_move:+.2f}"
+                            f"  last 0.5s {p_now - p_last:+.2f}  60-RTI avg {avg_now:,.2f} ({n_now}) moved {avg_move:+.2f}"
+                            f" vs strike {avg_now - (self.offset or 0.0) - b.strike:+.2f}"
                             f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
+        # MOMENTUM HAS BUILT: a big move in $ (not just big vs a quiet market), and the
+        # longer --scalp-build window moved the same way, by more
+        p_build = self._brti_ago(now, a.scalp_build)
+        build = (p_now - p_build) if p_build is not None else 0.0
+        # HIGH VOL: volatility right now well above its usual level (last 15 min median)
+        base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else None
+        vol_ratio = sig / base if base else 0.0
+        # OUR EXCHANGES AGREE: lead exchanges (Binance, Bybit, Coinbase, OKX, Kalshi perp)
+        # moved the same way by at least half the minimum move over the same window
+        agree, seen = 0, 0
+        for k, dq in self.venue_hist.items():
+            old = next((m for t, m in reversed(dq) if now - t >= a.scalp_window), None)
+            if old is None or not dq or now - dq[-1][0] > 1:
+                continue
+            seen += 1
+            if (dq[-1][1] - old) * d >= a.scalp_min_move / 2:
+                agree += 1
+        self.last_signal += (f"  | build {build:+.2f}$/{a.scalp_build:g}s  vol x{vol_ratio:.2f}"
+                             f"  exchanges agree {agree}/{seen}")
         if spread is None or spread > 0.01 + 1e-9:
+            return 0
+        if abs(move) < a.scalp_min_move or build * d < max(abs(move), a.scalp_min_move * 1.5) \
+                or vol_ratio < a.scalp_vol_mult or agree < a.scalp_agree:
             return 0
         if abs(move) >= need and share >= a.scalp_consistency and (p_now - p_last) * d > 0 \
                 and avg_move * d > 0:
@@ -812,6 +840,14 @@ class Trader:
                 self.px_hist.append((now, self.fast.value))
             if self.rep.value is not None:
                 self.brti_hist.append((now, self.rep.value))
+            for k, dq in self.venue_hist.items():
+                bk_ = self.books.get(k)
+                if bk_ is not None and now - bk_.last_ts < 1:
+                    bb, ba = bk_.best_bid(), bk_.best_ask()
+                    if bb is not None and ba is not None:
+                        dq.append((now, (bb + ba) / 2))
+            if self.sigma.value and (not self.sigma_hist or now - self.sigma_hist[-1][0] >= 1):
+                self.sigma_hist.append((now, self.sigma.value))
             if b is not self.market:
                 self.fair_hist.clear()
                 if self.market is not None:
@@ -1132,6 +1168,14 @@ def main():
     ap.add_argument("--scalp-k", type=float, default=2.0, help="move must be k x BRTI's normal move")
     ap.add_argument("--scalp-consistency", type=float, default=0.6,
                     help="share of 0.2 s steps going the move's way (size behind it, not one print)")
+    ap.add_argument("--scalp-min-move", type=float, default=15.0,
+                    help="BRTI must move at least this many $ over the window (pushing hard)")
+    ap.add_argument("--scalp-build", type=float, default=10.0,
+                    help="the move must have built over this many seconds (same way, bigger)")
+    ap.add_argument("--scalp-vol-mult", type=float, default=1.3,
+                    help="volatility now must be this many times its 15-min median")
+    ap.add_argument("--scalp-agree", type=int, default=5,
+                    help="how many of the 7 lead exchanges must move the same way")
     ap.add_argument("--scalp-tp", type=float, default=0.02, help="resting sell this far above entry")
     ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
     ap.add_argument("--scalp-entry-ttl", type=float, default=3.0,
