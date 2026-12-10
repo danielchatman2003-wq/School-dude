@@ -50,13 +50,15 @@ def phi(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
 
 
-def fair_yes(rep, rv, book, now, spot=None):
+def fair_yes(rep, rv, book, now, spot=None, vol=None):
     """P(60 s average of BRTI before close >= strike), from our replica and its vol.
-    `spot` replaces the current BRTI (e.g. with the fast BRTI) for the unobserved part."""
+    `spot` replaces the current BRTI (e.g. with the fast BRTI) for the unobserved part;
+    `vol` (annualized %) replaces our realized vol."""
     S, K = (spot if spot is not None else rep.value), book.strike
     if S is None or K is None:
         return None
-    vol = rv.rv(300, now) or rv.live()
+    if vol is None:
+        vol = rv.rv(300, now) or rv.live()
     if not vol:
         return None
     sig = S * vol / 100 / math.sqrt(YEAR_S)          # $ per sqrt(second)
@@ -72,6 +74,26 @@ def fair_yes(rep, rv, book, now, spot=None):
     if var <= 0:
         return 1.0 if mean >= K else 0.0
     return phi((mean - K) / math.sqrt(var))
+
+
+def implied_vol(rep, book, now, price, spot=None):
+    """The annualized vol (%) at which our model's YES probability equals `price`
+    (Kalshi's YES mid): the volatility Kalshi's traders are pricing in."""
+    if price is None or not 0.02 < price < 0.98:
+        return None   # near 0 or 1 the price says almost nothing about vol
+    f = lambda v: fair_yes(rep, None, book, now, spot, vol=v)  # noqa: E731
+    lo, hi = 1.0, 400.0
+    flo, fhi = f(lo), f(hi)
+    if flo is None or fhi is None or not min(flo, fhi) <= price <= max(flo, fhi):
+        return None
+    up = fhi > flo
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if (f(mid) < price) == up:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
 
 
 class Recorder:
@@ -167,7 +189,11 @@ async def sampler(rep, rv, feed, rec, books, fast):
             mids.append((bk.best_bid() + bk.best_ask()) / 2 if bk.bids and bk.asks else None)
             if bk.exch_ts and now - bk.last_ts < 1:
                 rec.lat.setdefault(k, []).append((bk.last_ts - bk.exch_ts) * 1000)
+        ym = b.yes_mid() if b else None
+        iv = implied_vol(rep, b, now, ym) if b else None
+        rvol = rv.rv(300, now) or rv.live()
         row = {"ts": now, "brti": rep.value, "fast": fv, "fair": fair, "fast_fair": ffair,
+               "iv_kalshi": iv, "rv": rvol,
                "yes_mid": b.yes_mid() if b else None, "yes_bid": b.yes_bid() if b else None,
                "yes_ask": b.yes_ask() if b else None, "market": b.ticker if b else None, "mids": mids}
         rec.series.append(row)
@@ -242,6 +268,13 @@ def report(rec, rep):
         out.append("FEED DELAY (our receive time - exchange timestamp, median; includes clock offset)")
         for k, xs in sorted(rec.lat.items(), key=lambda kv: statistics.median(kv[1])):
             out.append(f"  {k[0] + ':' + k[1]:<26} {statistics.median(xs):7.1f} ms")
+    pairs = [(r["iv_kalshi"], r["rv"]) for r in rec.series if r.get("iv_kalshi") and r.get("rv")]
+    if pairs:
+        ivs, rvs = [p[0] for p in pairs], [p[1] for p in pairs]
+        out.append("")
+        out.append(f"VOLATILITY: Kalshi implied (from YES mid) median {statistics.median(ivs):.1f}%  vs  "
+                   f"our realized median {statistics.median(rvs):.1f}%  "
+                   f"(ratio {statistics.median(i / r for i, r in pairs):.2f}, n={len(pairs)} samples)")
     tab = lead_table(rec)
     if tab:
         out.append("")
@@ -271,6 +304,12 @@ def dashboard(rep, rv, feeds, rec, now, fast=None):
     vol = rv.rv(300, now) or rv.live()
     if vol:
         lines.append(f"BRTI vol      {vol:.1f}% annualized   ±${rep.value * vol / 100 / math.sqrt(YEAR_S):.2f}/s")
+        kb = feeds["shared"].current
+        iv = implied_vol(rep, kb, now, kb.yes_mid()) if kb else None
+        if iv is not None:
+            verdict = ("Kalshi prices BTC CALMER than it is" if iv < vol * 0.8 else
+                       "Kalshi prices BTC WILDER than it is" if iv > vol * 1.25 else "about the same")
+            lines.append(f"VOL CHECK     ours {vol:.1f}%  vs  Kalshi implied {iv:.1f}%   -> {verdict}")
     if rec.kalshi_brti:
         t, v, delay, ours = rec.kalshi_brti[-1]
         lines.append(f"Kalshi BRTI   60s avg {v:,.2f} @ {time.strftime('%X', time.localtime(t))}  "
