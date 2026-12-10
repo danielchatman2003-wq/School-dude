@@ -566,13 +566,23 @@ class Trader:
         spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
         cd, cdesc = self.candle_setup(now)
         self.last_candle = (cd, cdesc)
-        state = "CHOP" if er < a.scalp_er else ("UP" if d > 0 else "DOWN")
+        # CHOP: the window is choppy when the clean-move ratio is under --scalp-er-exit;
+        # entries also need the window clean (>= --scalp-er) AND no chop in the last
+        # --chop-wait seconds
+        chop_now = er < a.scalp_er_exit
+        if chop_now:
+            self.last_chop = now
+        state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
+        chop_recent = now - getattr(self, "last_chop", -1e9) < a.chop_wait
         self.last_signal = (f"{state}  candles: {cdesc}\n          BRTI {net:+.2f}$/{a.scalp_regime:g}s  clean {er:.0%} (need {a.scalp_er:.0%})"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
                             f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
         if spread is None or spread > 0.01 + 1e-9:
+            return 0
+        if chop_recent:
+            self.last_signal = f"CHOP in the last {a.chop_wait:.0f}s - not trading  " + self.last_signal
             return 0
         if er < a.scalp_er or abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
                 or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen or cd != d:
@@ -1221,8 +1231,12 @@ def main():
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
-    ap.add_argument("--scalp-er", type=float, default=0.4,
-                    help="clean-move ratio (net / total path) needed; below it the window is chopping")
+    ap.add_argument("--scalp-er", type=float, default=0.6,
+                    help="clean-move ratio (net / total path) needed to enter")
+    ap.add_argument("--scalp-er-exit", type=float, default=0.4,
+                    help="below this clean-move ratio the window is choppy: no trading, stop scalping")
+    ap.add_argument("--chop-wait", type=float, default=20.0,
+                    help="after any chop, wait this many seconds of clean movement before trading")
     ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
     ap.add_argument("--scalp-avg-trend", type=float, default=2.0,
                     help="the 60-RTI average must have moved this many $ our way over --scalp-build")
