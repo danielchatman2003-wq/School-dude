@@ -348,6 +348,19 @@ class Trader:
                                   else k_bid)
             else:
                 return None, None, "flat: no new positions near close"
+        # ONE SIDE AT A TIME: holding YES -> only sell it; holding NO (short YES) -> only buy
+        # back; flat -> only the side our model favours (buy if fair is above Kalshi's mid,
+        # sell if below). Never a resting buy and sell together.
+        if a.one_side and note != "flattening":
+            if inv > 1e-9:
+                bid = None
+            elif inv < -1e-9:
+                ask = None
+            elif k_bid is not None and k_ask is not None:
+                if fair >= (k_bid + k_ask) / 2:
+                    ask = None
+                else:
+                    bid = None
         # never cross Kalshi's book (own orders excluded): stay post-only makers
         if bid is not None and k_ask is not None and bid >= k_ask:
             bid = k_ask - TICK
@@ -816,6 +829,8 @@ def main():
                     help="from N s before close: no new positions, only work the exit (post-only)")
     ap.add_argument("--taker-before", type=float, default=20,
                     help="from N s before close: close any position at Kalshi's price (taker)")
+    ap.add_argument("--both-sides", dest="one_side", action="store_false",
+                    help="quote a buy and a sell at the same time (default: one side only)")
     ap.add_argument("--exit-edge", type=float, default=0.0,
                     help="the closing side is quoted this far from fair (0 = at fair)")
     ap.add_argument("--ttl", type=int, default=20, help="orders expire on Kalshi after N s unless refreshed")
