@@ -722,6 +722,45 @@ class Trader:
             self.next_entry = now_s() + self.a.scalp_cooldown
             self.entering = False
 
+    def check_stop(self, b, detected):
+        """Fire the stop the moment Kalshi's price is --scalp-stop against our entry."""
+        if self.exiting:          # (runs even after a halt: a held position stays protected)
+            return
+        hs, inv = self.held.get(b.ticker), self.pos.get(b.ticker, 0.0)
+        if not hs or abs(inv) < 1e-9:
+            return
+        entry, stop = hs[1], self.a.scalp_stop
+        kb, ka = b.yes_bid(), b.yes_ask()
+        if inv > 0 and kb is not None and kb <= entry - stop + 1e-9:
+            self.exiting = True
+            asyncio.create_task(self.stop_exit(b, "ask", kb, abs(inv), entry, detected))
+        elif inv < 0 and ka is not None and ka >= entry + stop - 1e-9:
+            self.exiting = True
+            asyncio.create_task(self.stop_exit(b, "bid", ka, abs(inv), entry, detected))
+
+    async def stop_exit(self, b, side, price, n, entry, detected):
+        """Sell NOW: cancel the take-profit and send the immediate-or-cancel sell at the same
+        time (one round trip, not two). The sell may go --stop-slip below Kalshi's price so
+        it still fills if the book drops further in the next milliseconds."""
+        try:
+            limit = max(price - self.a.stop_slip, 0.01) if side == "ask" else min(price + self.a.stop_slip, 0.99)
+            tp = self.sides["ask" if side == "ask" else "bid"]
+            body = {"ticker": b.ticker, "client_order_id": f"mmstop-{uuid.uuid4().hex[:18]}", "side": side,
+                    "count": f"{n:.2f}", "price": f"{limit:.4f}", "time_in_force": "immediate_or_cancel",
+                    "reduce_only": True, "self_trade_prevention_type": "maker"}
+            sent = now_s()
+            jobs = [self._call(tp, "POST", "/portfolio/events/orders", body)]
+            if tp.order_id and not tp.busy:
+                jobs.append(self.cancel(tp, b.ticker))
+            res = await asyncio.gather(*jobs, return_exceptions=True)
+            st, p = res[0] if isinstance(res[0], tuple) else (0, {})
+            print(f"EXIT (3c stop) {b.ticker}: entry {entry:.2f}, Kalshi {price:.2f} -> {side} {n:g} limit {limit:.2f}"
+                  f" | detected->sent {1000 * (sent - detected):.0f} ms, round trip {1000 * (now_s() - sent):.0f} ms"
+                  f" | status {st}, filled {p.get('fill_count')}", flush=True)
+        finally:
+            self.exit_retry = now_s() + 0.2
+            self.exiting = False
+
     def exit_not_lower(self, b):
         """Kalshi's price would close the position at or above what we paid."""
         hs, inv = self.held.get(b.ticker), self.pos.get(b.ticker, 0.0)
@@ -1127,6 +1166,11 @@ class Trader:
             b = feed.books.get(msg.get("market_ticker"))
             if b is not None:
                 self.paper_trade(b, msg)
+        # WATCH LIKE A HAWK: on every Kalshi book change (not the 50 ms loop) check the stop
+        if self.a.strategy == "scalp" and kind in ("orderbook_delta", "orderbook_snapshot", "trade"):
+            b = self.market
+            if b is not None and msg.get("market_ticker") == b.ticker:
+                self.check_stop(b, recv)
 
     async def private_feed(self, auth):
         """Our fills, orders and positions (live mode)."""
@@ -1315,6 +1359,8 @@ def main():
                     help="mm = market making; scalp = momentum micro-scalps")
     ap.add_argument("--scalp-stop", type=float, default=0.03,
                     help="sell at Kalshi's price when it is this far against our entry")
+    ap.add_argument("--stop-slip", type=float, default=0.01,
+                    help="the stop's sell may fill this far below Kalshi's price at the moment it fired")
     ap.add_argument("--candle-secs", type=float, default=10.0, help="BRTI candle length in seconds")
     ap.add_argument("--candle-count", type=int, default=3,
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
