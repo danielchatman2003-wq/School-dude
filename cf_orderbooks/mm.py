@@ -165,6 +165,7 @@ class Trader:
         self.logf = open(args.log, "a", buffering=1) if args.log else None
         self.fills = 0
         self.rest_errors = 0
+        self.fair_hist = deque(maxlen=400)   # (ts, fair) every 50 ms, last 20 s
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
         if args.bias is not None:           # seed from an earlier calibration
@@ -254,8 +255,22 @@ class Trader:
             return None, None, f"last {a.stop_before:.0f}s"
         inv = self.pos.get(b.ticker, 0.0)
         center = fair - a.skew * inv
-        bid = math.floor((center - a.edge) / TICK + 1e-9) * TICK
-        ask = math.ceil((center + a.edge) / TICK - 1e-9) * TICK
+        # DIRECTIONAL PROTECTION: this market trends. Wider when fair is jumping around,
+        # and don't buy into a fall / sell into a rise: when fair dropped over the last
+        # `--trend-secs`, the bid steps down by that drop (and the ask up on a rise).
+        edge, trend = a.edge, 0.0
+        h = self.fair_hist
+        if len(h) > 40:
+            past = [f for t, f in h if now - t >= a.trend_secs]
+            if past:
+                trend = fair - past[-1]
+            fs = [f for t, f in h if now - t <= 10][::10]       # 0.5 s samples
+            if len(fs) > 4:
+                edge = max(a.edge, a.edge_vol * statistics.pstdev(
+                    [y - x for x, y in zip(fs, fs[1:])]))
+        bid = math.floor((center - edge - a.momentum * max(-trend, 0.0)) / TICK + 1e-9) * TICK
+        ask = math.ceil((center + edge + a.momentum * max(trend, 0.0)) / TICK - 1e-9) * TICK
+        self.last_edge, self.last_trend = edge, trend
         # never cross Kalshi's book (own orders excluded): stay post-only makers
         sb, sa = self.sides["bid"], self.sides["ask"]
         k_bid = self._best_ex(b.yes, sb.price, sb.count, True)
@@ -373,6 +388,9 @@ class Trader:
                     asyncio.create_task(self.cancel(s, b.ticker))
             elif s.order_id is None:
                 asyncio.create_task(self.place(s, b.ticker, price, a.size))
+            elif s.count <= 1e-9:
+                s.coid = s.order_id = s.price = None
+                s.count = s.filled = 0.0
             elif abs(price - s.price) > 1e-9 or s.expires - now < a.ttl / 2:
                 asyncio.create_task(self.amend(s, b.ticker, price))
 
@@ -405,6 +423,7 @@ class Trader:
             if self.rep.value is not None:
                 self.fast.update(self.rep.value, now)
             if b is not self.market:
+                self.fair_hist.clear()
                 if self.market is not None:
                     await self.cancel_all()
                     asyncio.create_task(self.settle_later(self.market))
@@ -417,6 +436,10 @@ class Trader:
                 asyncio.create_task(self.calibrate(b))
             if not bad:
                 fair = self.fair(b, now)
+                if fair is not None:
+                    if self.fair_hist and self.fair_hist[-1][0] < now - 1:   # gap: start over
+                        self.fair_hist.clear()
+                    self.fair_hist.append((now, fair))
             pnl = self.pnl(fair)
             if pnl < -a.max_loss and not self.halted:
                 self.halted = f"loss limit: P&L ${pnl:.2f} < -${a.max_loss:.2f}"
@@ -444,7 +467,8 @@ class Trader:
                     "kalshi_lat_ms": round(statistics.median(self.kalshi_lat)) if self.kalshi_lat else None,
                     "fair": fair, "k_bid": b.yes_bid() if b else None, "k_ask": b.yes_ask() if b else None,
                     "want": want, "resting": {n: (s.price, s.count) for n, s in self.sides.items()},
-                    "pos": self.pos.get(b.ticker, 0.0) if b else 0.0, "pnl": round(pnl, 4), "note": note})
+                    "pos": self.pos.get(b.ticker, 0.0) if b else 0.0, "pnl": round(pnl, 4), "note": note,
+                    "edge": round(getattr(self, "last_edge", 0), 4), "trend": round(getattr(self, "last_trend", 0), 4)})
             if self.halted and not any(s.order_id or s.busy for s in self.sides.values()):
                 return
 
@@ -609,11 +633,23 @@ async def amain(args):
           f"max position {args.max_pos}, edge {args.edge}, skew {args.skew}, loss limit ${args.max_loss}, "
           f"stop {args.stop_before}s before close, order ttl {args.ttl}s. Warming up "
           f"{args.warmup}s (feeds + volatility)...", flush=True)
+    # pick up positions we already hold (e.g. after a restart)
+    st, p, _ = await asyncio.to_thread(rest.call, "GET", "/portfolio/positions", None, "?limit=200")
+    for mp in p.get("market_positions", []) if st == 200 else []:
+        q = float(mp.get("position_fp") or 0)
+        if q and mp.get("ticker", "").startswith("KXBTC15M"):
+            tr.pos[mp["ticker"]] = q
+            tr.cash[mp["ticker"]] = -float(mp.get("market_exposure_dollars") or 0) * (1 if q > 0 else -1)
+            print(f"existing position {mp['ticker']}: {q:+.2f}", flush=True)
     await asyncio.sleep(args.warmup)
     main = asyncio.create_task(tr.run())
+    # Ctrl-C / kill: stop the trading loop cleanly so every order is cancelled below
+    import signal
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        asyncio.get_running_loop().add_signal_handler(sig, main.cancel)
     try:
         await asyncio.wait_for(main, timeout=args.duration)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError):
         pass
     finally:
         tr.halted = tr.halted or "stopped"
@@ -637,6 +673,11 @@ def main():
     ap.add_argument("--bias", type=float, default=None,
                     help="start with this replica bias ($, our 60 s avg - strike) from an earlier calibration")
     ap.add_argument("--skew", type=float, default=0.02, help="shift quotes by this per contract held")
+    ap.add_argument("--momentum", type=float, default=1.0,
+                    help="step the bid down by this x the fair drop (ask up on a rise) over --trend-secs")
+    ap.add_argument("--trend-secs", type=float, default=2.0)
+    ap.add_argument("--edge-vol", type=float, default=2.0,
+                    help="edge is at least this x the std dev of 0.5 s fair changes (last 10 s)")
     ap.add_argument("--stop-before", type=float, default=15, help="no quotes in the last N seconds")
     ap.add_argument("--ttl", type=int, default=20, help="orders expire on Kalshi after N s unless refreshed")
     ap.add_argument("--warmup", type=float, default=90, help="seconds of data before quoting")
