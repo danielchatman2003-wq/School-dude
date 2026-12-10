@@ -6,6 +6,8 @@
     python -m cf_orderbooks --jsonl books.jsonl --levels 20 --duration 60
     python -m cf_orderbooks --ticks ticks.jsonl          # every single book update
     python -m cf_orderbooks --ticks ticks.jsonl --tick-levels 10 --quiet
+    python -m cf_orderbooks --cf-only                    # just the 7 CF constituents
+    python -m cf_orderbooks --exchanges binance bybit deribit
 """
 
 import argparse
@@ -17,6 +19,7 @@ import time
 
 from .constituents import constituents
 from .feeds import FEEDS
+from .feeds_extra import EXTRA_VENUES
 
 try:
     import orjson
@@ -66,7 +69,7 @@ def render(feeds, books):
     rows.append("-" * len(hdr))
     for k, b in sorted(books.items()):
         ex, pair = k
-        f = feeds[ex]
+        f = feeds[k]
         bb, ba = b.best_bid(), b.best_ask()
         spread = (ba - bb) if bb and ba else None
         bps = spread / ((ba + bb) / 2) * 1e4 if spread is not None else None
@@ -80,8 +83,8 @@ def render(feeds, books):
             f"{f'{(now - b.last_ts) * 1000:.0f}' if b.last_ts else '-':>7} "
             f"{f'{lat[k]:.0f}' if lat.get(k) is not None else '-':>7}  {status}"
         )
-    # consolidated view across all BTC/USD books
-    usd = [b for (ex, p), b in books.items() if p == "BTC/USD" and b.bids and b.asks]
+    # consolidated view across the CF constituents' BTC/USD books
+    usd = [b for (ex, p), b in books.items() if p == "BTC/USD" and b.bids and b.asks and ex in FEEDS]
     if usd:
         hb = max(usd, key=lambda b: b.best_bid())
         la = min(usd, key=lambda b: b.best_ask())
@@ -94,7 +97,10 @@ def render(feeds, books):
 
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--exchanges", nargs="*", help="subset of: " + " ".join(FEEDS))
+    ap.add_argument("--exchanges", nargs="*",
+                    help="subset of: " + " ".join(list(FEEDS) + list(EXTRA_VENUES)))
+    ap.add_argument("--cf-only", action="store_true",
+                    help="only the CF Benchmarks constituents (no Binance/Bybit/Deribit)")
     ap.add_argument("--eur", action="store_true", help="also stream BTC/EUR where it is a constituent")
     ap.add_argument("--interval", type=float, default=0.1, help="seconds between screen/file updates (default 0.1)")
     ap.add_argument("--jsonl", help="append book snapshots to this JSON-lines file each interval")
@@ -108,13 +114,21 @@ async def main():
 
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s")
     cons = constituents(args.eur)
-    chosen = args.exchanges or list(cons)
-    unknown = set(chosen) - set(cons)
+    allv = list(cons) + ([] if args.cf_only else list(EXTRA_VENUES))
+    chosen = args.exchanges or allv
+    unknown = set(chosen) - set(cons) - set(EXTRA_VENUES)
     if unknown:
-        sys.exit(f"not a CF BTC constituent: {', '.join(unknown)}")
+        sys.exit(f"unknown venue: {', '.join(unknown)}")
 
     books = {}
-    feeds = {ex: FEEDS[ex](cons[ex], books) for ex in chosen}
+    feed_list = []
+    for ex in chosen:
+        if ex in cons:
+            feed_list.append(FEEDS[ex](cons[ex], books))
+        else:
+            feed_list.extend(cls(None, books) for cls in EXTRA_VENUES[ex])
+    # (exchange, pair) -> the feed that maintains that book
+    feeds = {(f.name, pair): f for f in feed_list for pair in f.pairs.values()}
     ticks = open(args.ticks, "a", buffering=1 << 20) if args.ticks else None
     if ticks:
         n = args.tick_levels
@@ -125,7 +139,7 @@ async def main():
 
         for b in books.values():
             b.listener = on_update
-    tasks = [asyncio.create_task(f.run()) for f in feeds.values()]
+    tasks = [asyncio.create_task(f.run()) for f in feed_list]
     out = open(args.jsonl, "a") if args.jsonl else None
     start = time.time()
     tty = sys.stdout.isatty()
@@ -153,7 +167,7 @@ async def main():
             sys.stdout.write("\033[?25h\n")
         for t in tasks:
             t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait(tasks, timeout=3)
         if out:
             out.close()
         if ticks:

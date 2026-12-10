@@ -42,6 +42,26 @@ class Book:
         else:
             book[price] = q
 
+    def overlay_top(self, side: str, price, qty):
+        """Apply a newer best bid/ask (from a faster BBO stream) on top of the book:
+        levels better than it no longer exist, and its size is current."""
+        p, q = float(price), float(qty)
+        if side == "bid":
+            while self.bids and self.bids.peekitem(-1)[0] > p:
+                self.bids.popitem(-1)
+            if q:
+                self.bids[p] = q
+            # a new best bid can't be at or above the best ask
+            while self.asks and self.asks.peekitem(0)[0] <= p:
+                self.asks.popitem(0)
+        else:
+            while self.asks and self.asks.peekitem(0)[0] < p:
+                self.asks.popitem(0)
+            if q:
+                self.asks[p] = q
+            while self.bids and self.bids.peekitem(-1)[0] >= p:
+                self.bids.popitem(-1)
+
     def replace(self, bids, asks, exch_ts=None):
         """Replace the whole book from iterables of (price, qty)."""
         self.bids = SortedDict({float(p): float(q) for p, q in bids if float(q) != 0.0})

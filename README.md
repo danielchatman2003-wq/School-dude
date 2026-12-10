@@ -1,8 +1,9 @@
-# CF Benchmarks BTC order books
+# CF Benchmarks BTC order books (+ Binance, Bybit, Deribit)
 
 Streams the live BTC order book from every exchange that currently feeds the
-CME CF Bitcoin Reference Rate / Real Time Index (BRR, BRRNY, BRRAP, BRTI) over
-each exchange's public WebSocket. No API keys are needed.
+CME CF Bitcoin Reference Rate / Real Time Index (BRR, BRRNY, BRRAP, BRTI), plus
+Binance, Bybit and Deribit, over each exchange's public WebSocket. No API keys
+are needed.
 
 Constituents are taken from CF Benchmarks' Constituent Exchanges List v13.7
 (24 Aug 2026):
@@ -12,7 +13,7 @@ Measured from a US cloud host, BTC/USD, Dec 2026:
 
 | Exchange     | BTC/USD | BTC/EUR | Feed | Book updates/s | Depth |
 |--------------|:-:|:-:|------|------:|------|
-| Bitstamp     | ✓ | ✓ | `live_orders` (every order event), seeded from REST L3 snapshot | ~400 | full |
+| Bitstamp     | ✓ | ✓ | `live_orders` + `live_trades` (every order event), seeded from REST L3 snapshot | ~420 | full |
 | Kraken       | ✓ | ✓ | v2 `book`, tick-by-tick | ~300 | 1000 |
 | Gemini       | ✓ |   | v2 `l2`, tick-by-tick | ~115 | full |
 | Crypto.com   | ✓ |   | `book.BTC_USD.50`, deltas every 10 ms (sequence-checked) | ~80 | 50 |
@@ -24,6 +25,23 @@ Where the exchange is the limit:
 - **Coinbase**: the unbatched Exchange `level2`/`full` feeds need a Coinbase Exchange API key.
 - **LMAX**: the public feed publishes one snapshot per second; faster data needs an LMAX account (FIX/market-data API).
 - **Bullish**: `l2Orderbook` is the fastest public feed.
+
+### Binance, Bybit, Deribit (not CF constituents)
+
+| Venue | Book | Feed | Book updates/s | Depth |
+|-------|------|------|------:|------|
+| Binance | BTC/USDT spot | `depth@100ms` diffs + REST snapshot, real-time `bookTicker` laid over the top (by update id) | ~420 | 5000 |
+| Binance | BTCUSDT perp | `depth@0ms` diffs + REST snapshot + `bookTicker` | ~600 | 1000 |
+| Bybit | BTC/USDT spot | `orderbook.50` (20 ms) + `orderbook.1` (10 ms) laid over the top (by `seq`) | ~50 | 50 |
+| Bybit | BTCUSDT perp | same, `linear` | ~80 | 50 |
+| Deribit | BTC-PERPETUAL | `book.BTC-PERPETUAL.raw`, change_id gap-checked | ~5 | full |
+
+Geo-blocking: Binance's main API and Bybit's REST API refuse US IP addresses.
+From a blocked location, Binance spot switches to the market-data-only
+`data-stream.binance.vision` / `data-api.binance.vision` hosts (same data), and the
+Binance perp (whose REST snapshot is blocked) runs on `depth20@100ms` snapshots +
+`depth@0ms` diffs + `bookTicker`: exact real-time top of book, 20 levels. Bybit
+needs no REST call, so it works anywhere its WebSocket does.
 
 itBit/Paxos was suspended as a constituent effective 27 Jul 2026, so it is not included.
 
@@ -40,14 +58,15 @@ python -m cf_orderbooks
 Options:
 
 - `--eur`: also stream BTC/EUR (the BTCEUR_RTI venues).
-- `--exchanges kraken coinbase`: only some venues.
+- `--exchanges kraken binance deribit`: only some venues.
+- `--cf-only`: only the 7 CF constituents.
 - `--jsonl books.jsonl --levels 25`: append a snapshot of every book (top N levels per side) each `--interval` seconds (default 0.1 s; also the screen refresh rate).
 - `--ticks ticks.jsonl`: write **every** book update the moment it arrives (best bid/ask by default; `--tick-levels 10` for more depth). Each line has `recv_ts` (local) and `exch_ts` (exchange timestamp, when the feed sends one).
 - `--duration 60`: stop after 60 s.
 - `--quiet`: don't print the table.
 
 The table shows best bid/ask, spread, depth held per side, updates/s, data age
-and latency (local receive time minus exchange timestamp; needs an NTP-synced clock) per venue, plus the best bid and best ask across all BTC/USD venues.
+and latency (local receive time minus exchange timestamp; needs an NTP-synced clock) per venue, plus the best bid and best ask across the CF constituents' BTC/USD books.
 Each feed reconnects automatically and rebuilds its book from a fresh snapshot.
 
 For the lowest latency, run it on a machine close to the exchanges (most run in

@@ -60,15 +60,19 @@ class Feed:
     ping_interval: float | None = 20  # websocket-level pings
     stall_timeout: float = 15         # reconnect if no message arrives for this long
 
-    def __init__(self, quotes: list[str], books: dict):
-        self.quotes = quotes
+    def __init__(self, quotes: list[str] | None, books: dict):
+        self.quotes = quotes or []
         self.books = books  # shared dict (exchange, pair) -> Book
         self.connected = False
         self.reconnects = 0
         self.last_error = ""
-        self.pairs = {q: f"BTC/{q}" for q in quotes}
+        self.pairs = self.make_pairs()
         for pair in self.pairs.values():
             books[(self.name, pair)] = Book(self.name, pair, self.max_depth())
+
+    def make_pairs(self) -> dict:
+        """exchange symbol/quote -> display pair label."""
+        return {q: f"BTC/{q}" for q in self.quotes}
 
     def max_depth(self):
         return None
@@ -85,6 +89,9 @@ class Feed:
 
     async def keepalive(self, ws):
         """Application-level keepalive, for feeds that need one."""
+
+    def on_error(self, e):
+        """Hook for connection/snapshot errors (e.g. switch endpoint on a geo-block)."""
 
     async def _watchdog(self, ws):
         while True:
@@ -104,6 +111,7 @@ class Feed:
                     ping_interval=self.ping_interval,
                     max_size=None,
                     open_timeout=20,
+                    close_timeout=1,
                 ) as ws:
                     for pair in self.pairs.values():
                         self.book(pair).clear()
@@ -125,6 +133,7 @@ class Feed:
             except Exception as e:  # noqa: BLE001 - keep every feed alive
                 self.last_error = f"{type(e).__name__}: {e}"[:200]
                 log.warning("%s: %s", self.name, self.last_error)
+                self.on_error(e)
                 if isinstance(e, Resync):
                     backoff = 0
             self.connected = False
@@ -218,8 +227,14 @@ class Bitstamp(Feed):
     The `order_book` channel is throttled to ~10 msgs/s; `live_orders` streams
     every order create/change/delete as it happens (~400 msgs/s on BTC/USD). The
     book is seeded from the REST L3 snapshot (`order_book?group=2`) and events are
-    replayed on top of it by microtimestamp. The 10/s `order_book` channel is also
-    subscribed as a drift check: if the top of book disagrees for ~3 s, it resyncs.
+    replayed on top of it by microtimestamp.
+
+    Bitstamp doesn't always send `order_deleted` for a resting order that is filled
+    completely, so `live_trades` is also used: a trade that fills an order's whole
+    remaining amount removes it. As a backstop, if the book is still crossed at a
+    later exchange timestamp, the older of the two crossing levels (order ids are
+    time-ordered) is dropped. The 10/s `order_book` channel is a final drift check:
+    if the top of book disagrees for ~3 s, the book is rebuilt from a new snapshot.
     """
 
     name = "bitstamp"
@@ -232,53 +247,103 @@ class Bitstamp(Feed):
         for q in self.quotes:
             mkt = f"btc{q.lower()}"
             self.state[mkt] = {
-                "pair": f"BTC/{q}", "orders": {}, "buffer": [], "seeded": False,
-                "mismatch": 0, "seed_task": None,
+                "pair": f"BTC/{q}", "orders": {}, "levels": {}, "buffer": [],
+                "seeded": False, "mismatch": 0, "seed_task": None, "crossed_at": None,
             }
-            for ch in (f"live_orders_{mkt}", f"order_book_{mkt}"):
+            for ch in (f"live_orders_{mkt}", f"live_trades_{mkt}", f"order_book_{mkt}"):
                 await ws.send(json.dumps({"event": "bts:subscribe", "data": {"channel": ch}}))
 
+    # -- order-level bookkeeping --------------------------------------------
+    def _add(self, st, oid, side, price, amount):
+        st["orders"][oid] = (side, price, amount)
+        st["levels"].setdefault((side, price), set()).add(oid)
+        self.book(st["pair"]).add_qty(side, price, amount)
+
+    def _del(self, st, oid):
+        o = st["orders"].pop(oid, None)
+        if o is None:
+            return
+        side, price, amount = o
+        ids = st["levels"].get((side, price))
+        if ids is not None:
+            ids.discard(oid)
+            if not ids:
+                del st["levels"][(side, price)]
+                b = self.book(st["pair"])
+                (b.bids if side == "bid" else b.asks).pop(price, None)  # exact, no float residue
+                return
+        self.book(st["pair"]).add_qty(side, price, -amount)
+
+    # -- snapshot -----------------------------------------------------------
     async def _seed(self, mkt):
         st = self.state[mkt]
         snap = await asyncio.to_thread(self._fetch, mkt)
         snap_ts = int(snap["microtimestamp"])
-        b = self.book(st["pair"])
-        b.clear()
-        orders = st["orders"]
-        orders.clear()
+        self.book(st["pair"]).clear()
+        st["orders"].clear()
+        st["levels"].clear()
+        st["crossed_at"] = None
         for side, rows in (("bid", snap["bids"]), ("ask", snap["asks"])):
             for price, amount, oid in rows:
-                p, a = float(price), float(amount)
-                orders[int(oid)] = (side, p, a)
-                b.add_qty(side, p, a)
+                self._add(st, int(oid), side, float(price), float(amount))
         for ev, d in st["buffer"]:
             if int(d["microtimestamp"]) > snap_ts:
-                self._apply(st, ev, d)
+                self._event(st, ev, d)
         st["buffer"].clear()
         st["seeded"] = True
-        bb, ba = b.best_bid(), b.best_ask()
-        if bb is None or ba is None or bb < ba:
-            b.touch(snap_ts / 1e6)
+        self._publish(st, snap_ts)
 
     def _fetch(self, mkt):
         req = urllib.request.Request(self.REST.format(mkt), headers={"User-Agent": "cf-orderbooks"})
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read())
 
-    def _apply(self, st, ev, d):
-        b = self.book(st["pair"])
-        orders = st["orders"]
+    # -- events -------------------------------------------------------------
+    def _event(self, st, ev, d):
+        mts = int(d["microtimestamp"])
+        if st["crossed_at"] is not None and mts > st["crossed_at"]:
+            self._uncross(st)
+        if ev == "trade":
+            # remove a resting order that this trade filled completely
+            amt = float(d["amount_str"])
+            for oid in (d["buy_order_id"], d["sell_order_id"]):
+                o = st["orders"].get(oid)
+                if o and o[2] <= amt * (1 + 1e-9) + 1e-12:
+                    self._del(st, oid)
+            return
         oid = d["id"]
-        old = orders.pop(oid, None)
-        if old:
-            b.add_qty(old[0], old[1], -old[2])
+        self._del(st, oid)
         if ev != "order_deleted":
             amount = float(d["amount_str"])
             if amount > 0:
                 side = "bid" if d["order_type"] == 0 else "ask"
-                price = float(d["price_str"])
-                orders[oid] = (side, price, amount)
-                b.add_qty(side, price, amount)
+                self._add(st, oid, side, float(d["price_str"]), amount)
+
+    def _uncross(self, st):
+        b = self.book(st["pair"])
+        while b.bids and b.asks and b.best_bid() >= b.best_ask():
+            bid_ids = st["levels"].get(("bid", b.best_bid())) or {0}
+            ask_ids = st["levels"].get(("ask", b.best_ask())) or {0}
+            if max(bid_ids) < max(ask_ids):
+                stale_side, price, ids = "bid", b.best_bid(), bid_ids
+            else:
+                stale_side, price, ids = "ask", b.best_ask(), ask_ids
+            for oid in list(ids):
+                self._del(st, oid)
+            (b.bids if stale_side == "bid" else b.asks).pop(price, None)
+        st["crossed_at"] = None
+
+    def _publish(self, st, mts):
+        """Publish the book unless it is crossed mid-match (an aggressive order is
+        created before the resting orders it fills are removed)."""
+        b = self.book(st["pair"])
+        bb, ba = b.best_bid(), b.best_ask()
+        if bb is not None and ba is not None and bb >= ba:
+            if st["crossed_at"] is None:
+                st["crossed_at"] = mts
+            return
+        st["crossed_at"] = None
+        b.touch(mts / 1e6)
 
     async def handle(self, ws, m):
         ev = m.get("event")
@@ -292,21 +357,14 @@ class Bitstamp(Feed):
         if ev == "bts:subscription_succeeded" and ch.startswith("live_orders_"):
             st["seed_task"] = asyncio.create_task(self._seed(mkt))
             return
-        if ev in ("order_created", "order_changed", "order_deleted"):
+        if ev in ("order_created", "order_changed", "order_deleted", "trade"):
             d = m["data"]
             if not st["seeded"]:
                 st["buffer"].append((ev, d))
-                return
-            self._apply(st, ev, d)
-            b = self.book(st["pair"])
-            # An aggressive order is created before the resting orders it fills are
-            # removed (same microtimestamp), so the book is briefly crossed mid-match.
-            # Only publish once the match has finished and the book is consistent.
-            bb, ba = b.best_bid(), b.best_ask()
-            if bb is None or ba is None or bb < ba:
-                b.touch(int(d["microtimestamp"]) / 1e6)
-            return
-        if ev == "data" and ch.startswith("order_book_") and st["seeded"]:
+            else:
+                self._event(st, ev, d)
+                self._publish(st, int(d["microtimestamp"]))
+        elif ev == "data" and ch.startswith("order_book_") and st["seeded"]:
             self._check_drift(st, m["data"])
         t = st["seed_task"]
         if t is not None and t.done() and t.exception():
@@ -472,4 +530,5 @@ class Bullish(Feed):
         self.book(self.sym[d["symbol"]]).replace(pairs(d["bids"]), pairs(d["asks"]), ts)
 
 
+# CF Benchmarks BTC constituents: venue -> feed class
 FEEDS = {f.name: f for f in (Bitstamp, Bullish, Coinbase, CryptoCom, Gemini, Kraken, LMAX)}
