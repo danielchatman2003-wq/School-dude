@@ -49,6 +49,9 @@ import http.client
 import json
 import logging
 import math
+import os
+import ssl
+import urllib.parse
 import statistics
 import threading
 import time
@@ -89,7 +92,15 @@ class Rest:
     def _conn(self):
         c = getattr(self.local, "conn", None)
         if c is None:
-            c = self.local.conn = http.client.HTTPSConnection(REST_HOST, timeout=5)
+            ctx = ssl.create_default_context()
+            proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+            if proxy:   # go through the HTTPS proxy when the machine requires one
+                u = urllib.parse.urlparse(proxy)
+                c = http.client.HTTPSConnection(u.hostname, u.port, timeout=5, context=ctx)
+                c.set_tunnel(REST_HOST, 443)
+            else:
+                c = http.client.HTTPSConnection(REST_HOST, timeout=5, context=ctx)
+            self.local.conn = c
         return c
 
     def call(self, method, path, body=None, query=""):
@@ -153,8 +164,12 @@ class Trader:
         self.decisions = 0
         self.logf = open(args.log, "a", buffering=1) if args.log else None
         self.fills = 0
+        self.rest_errors = 0
         self.offsets = deque(maxlen=4)   # our replica's 60 s average minus Kalshi's strike
         self.offset = None
+        if args.bias is not None:           # seed from an earlier calibration
+            self.offsets.append(args.bias)
+            self.offset = args.bias
         self.calibrating = set()
 
     # ---------------------------------------------------------------- logging
@@ -188,6 +203,8 @@ class Trader:
             bad.append(f"loop late {now - self.last_loop - STEP:.2f}s")
         if not self.private_ok:
             bad.append("private order feed down")
+        if self.rest_errors >= 5:
+            self.halted = self.halted or f"{self.rest_errors} order calls failed to reach Kalshi"
         if not (self.rv.rv(300, now) or self.rv.live()):
             bad.append("no volatility yet")
         if self.offset is None and not self.a.no_cal:
@@ -258,7 +275,13 @@ class Trader:
     # ---------------------------------------------------------------- orders
     async def _call(self, side, method, path, body=None, query=""):
         t0 = now_s()
-        st, payload, ms = await asyncio.to_thread(self.rest.call, method, path, body, query)
+        try:
+            st, payload, ms = await asyncio.to_thread(self.rest.call, method, path, body, query)
+        except Exception as e:  # noqa: BLE001 - network failure: treat as a failed call
+            self.rest_errors += 1
+            self.write({"src": "rest", "side": side.name, "method": method, "path": path,
+                        "status": 0, "error": repr(e)[:200], "sent": t0})
+            return 0, {}
         self.order_ms.append(ms)
         self.write({"src": "rest", "side": side.name, "method": method, "path": path, "status": st,
                     "ms": round(ms, 1), "sent": t0, "resp": payload})
@@ -611,6 +634,8 @@ def main():
     ap.add_argument("--max-loss", type=float, default=5.0, help="stop everything at this session loss ($)")
     ap.add_argument("--edge", type=float, default=0.03, help="quote this far from fair (in $ per contract)")
     ap.add_argument("--no-cal", action="store_true", help="quote before the first strike calibration")
+    ap.add_argument("--bias", type=float, default=None,
+                    help="start with this replica bias ($, our 60 s avg - strike) from an earlier calibration")
     ap.add_argument("--skew", type=float, default=0.02, help="shift quotes by this per contract held")
     ap.add_argument("--stop-before", type=float, default=15, help="no quotes in the last N seconds")
     ap.add_argument("--ttl", type=int, default=20, help="orders expire on Kalshi after N s unless refreshed")
