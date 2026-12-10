@@ -219,7 +219,7 @@ class Trader:
         self.exit_retry = 0.0
         self.held = {}          # ticker -> (opened_ts, entry price)
         self.px_hist = deque(maxlen=600)    # (ts, our live BTC price) every 50 ms, last 30 s
-        self.k_hist = deque(maxlen=600)     # (ts, Kalshi mid) every 50 ms
+        self.brti_hist = deque(maxlen=600)  # (ts, our BRTI) every 50 ms
         self.entering = False
         self.next_entry = 0.0
         self.scalp_dir = 0      # +1 rode a rise (long YES), -1 rode a fall (short YES)
@@ -488,57 +488,58 @@ class Trader:
                 return f
         return None
 
-    def scalp_signal(self, now, b, fair):
-        """+1 = clear move up (buy YES), -1 = clear move down (buy NO), 0 = nothing.
-        Clear = our BTC price moved more than --scalp-k sigma over --scalp-window seconds,
-        the last half of that window kept going the same way, the fair value moved at least
-        --scalp-dfair, there is time left, and Kalshi hasn't caught up yet (our fair is
-        beyond Kalshi's price by the taker fee + --scalp-edge)."""
+    def _brti_ago(self, now, secs):
+        for t, p in reversed(self.brti_hist):
+            if now - t >= secs:
+                return p
+        return None
+
+    def scalp_signal(self, now, b):
+        """The user's rule. +1 = BRTI flying up (buy YES), -1 = flying down (buy NO), 0 = no.
+        - BRTI moved at least --scalp-k x its normal move over --scalp-window seconds
+        - with size behind it: most 0.2 s steps in the window went that way (not one print)
+        - still moving in the last half-second (not after the move already happened)
+        - the 60 s running average is moving the same way
+        - still time left (not the last --scalp-min-time seconds)
+        - Kalshi's spread is 1 cent, so a 1-2 cent target is reachable"""
         a = self.a
         tleft = b.close_ts - now
-        sig = self.sigma.value
-        p_now = self.fast.value
-        p_w, p_h = self._px_ago(now, a.scalp_window), self._px_ago(now, a.scalp_window / 2)
-        f_w = self._fair_ago(now, a.scalp_window)
-        if None in (sig, p_now, p_w, p_h, f_w, fair) or tleft < a.scalp_min_time:
-            self.last_signal = "no signal (warming up / too close to the close)"
+        sig, p_now = self.sigma.value, self.rep.value
+        p_w = self._brti_ago(now, a.scalp_window)
+        p_last = self._brti_ago(now, 0.5)
+        if None in (sig, p_now, p_w, p_last):
+            self.last_signal = "warming up"
             return 0
-        move, recent = p_now - p_w, p_now - p_h
+        if tleft < a.scalp_min_time:
+            self.last_signal = f"last {a.scalp_min_time:.0f}s of the window: no entries"
+            return 0
+        move = p_now - p_w
         need = a.scalp_k * sig * math.sqrt(a.scalp_window)
-        dfair = fair - f_w
-        bk = getattr(self, "last_book", None) or self.book_info(b)
-        k_bid, k_ask = bk["k_bid"], bk["k_ask"]
-        dist = p_now - (self.offset or 0.0) - b.strike
-        self.last_signal = (f"move {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  last half {recent:+.2f}"
-                            f"  dfair {dfair * 100:+.1f}c  {'toward' if dist * move < 0 else 'away from'} strike")
-        if k_bid is None or k_ask is None:
+        d = 1 if move > 0 else -1
+        pts = [p for t, p in self.brti_hist if now - t <= a.scalp_window][::4]      # 0.2 s steps
+        steps = [y - x for x, y in zip(pts, pts[1:]) if y != x]
+        share = sum(1 for x in steps if x * d > 0) / len(steps) if steps else 0.0
+        sec = int(now)
+        avg_now, _ = self.rep.avg60(sec)
+        avg_then, _ = self.rep.avg60(sec - max(int(a.scalp_window), 1))
+        avg_move = (avg_now - avg_then) if avg_now is not None and avg_then is not None else 0.0
+        k_bid, k_ask = b.yes_bid(), b.yes_ask()
+        spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
+        self.last_signal = (f"BRTI {move:+.2f}$/{a.scalp_window:g}s (need {need:.2f})  same-way steps {share:.0%}"
+                            f"  last 0.5s {p_now - p_last:+.2f}  60s avg {avg_move:+.2f}"
+                            f"  spread {spread * 100 if spread is not None else float('nan'):.1f}c")
+        if spread is None or spread > 0.01 + 1e-9:
             return 0
-        # Kalshi hasn't caught up: over the same window our fair moved more than Kalshi's
-        # mid did by the taker fee + spread cost + --scalp-edge (a change, so a constant gap
-        # between our level and Kalshi's doesn't bias it to one side)
-        k_w = None
-        for t, m in reversed(self.k_hist):
-            if now - t >= a.scalp_window:
-                k_w = m
-                break
-        if k_w is None:
-            return 0
-        dk = (k_bid + k_ask) / 2 - k_w
-        lag = dfair - dk
-        half_spread = (k_ask - k_bid) / 2
-        self.last_signal += f"  kalshi moved {dk * 100:+.1f}c  lag {lag * 100:+.1f}c"
-        if move > need and recent > 0 and dfair >= a.scalp_dfair and k_ask <= 0.90 \
-                and lag >= self.taker_fee(k_ask) + half_spread + a.scalp_edge:
-            return 1
-        if move < -need and recent < 0 and -dfair >= a.scalp_dfair and k_bid >= 0.10 \
-                and -lag >= self.taker_fee(k_bid) + half_spread + a.scalp_edge:
-            return -1
+        if abs(move) >= need and share >= a.scalp_consistency and (p_now - p_last) * d > 0 \
+                and avg_move * d > 0:
+            price = k_ask if d > 0 else k_bid
+            if 0.05 <= price <= 0.95:
+                return d
         return 0
 
     def scalp_stalled(self, now):
-        """The move has stopped: over the last --scalp-stall seconds our price did not keep
-        going our way."""
-        p_now, p_s = self.fast.value, self._px_ago(now, self.a.scalp_stall)
+        """The move died or reversed: BRTI made no progress our way over --scalp-stall s."""
+        p_now, p_s = self.rep.value, self._brti_ago(now, self.a.scalp_stall)
         if p_now is None or p_s is None or not self.scalp_dir:
             return False
         return (p_now - p_s) * self.scalp_dir <= 0
@@ -571,11 +572,12 @@ class Trader:
         """Reason to close right now at Kalshi's price: held too long, or fair moved against us."""
         opened, entry = self.held[b.ticker]
         inv = self.pos.get(b.ticker, 0.0)
-        if self.a.strategy == "scalp":
+        if self.a.strategy == "scalp":      # only the user's exits: move died, or window ending
             if now - opened > self.a.scalp_grace and self.scalp_stalled(now):
-                return f"move stalled ({self.a.scalp_stall:g}s)"
-            if b.close_ts - now < self.a.scalp_min_time / 2:
-                return "scalp: too close to the close"
+                return f"move died/reversed ({self.a.scalp_stall:g}s)"
+            if b.close_ts - now < self.a.taker_before:
+                return "window ending"
+            return None
         if now - opened > self.a.hold_max:
             return f"held {now - opened:.0f}s > {self.a.hold_max:.0f}s"
         if fair is not None and (inv > 0 and fair < entry - self.a.stop_loss
@@ -764,8 +766,8 @@ class Trader:
                 self.fast.update(self.rep.value, now)
             if self.fast.value:
                 self.px_hist.append((now, self.fast.value))
-            if b is not None and b.yes_bid() is not None and b.yes_ask() is not None:
-                self.k_hist.append((now, (b.yes_bid() + b.yes_ask()) / 2))
+            if self.rep.value is not None:
+                self.brti_hist.append((now, self.rep.value))
             if b is not self.market:
                 self.fair_hist.clear()
                 if self.market is not None:
@@ -810,10 +812,10 @@ class Trader:
                     and now - b.last_recv < 3 and not self.exiting and now >= self.exit_retry \
                     and self.hold_breach(now, b, fair):
                 asyncio.create_task(self.taker_exit(b, self.hold_breach(now, b, fair)))
-            elif a.strategy == "scalp" and b is not None and not self.guard_fail and fair is not None \
+            elif a.strategy == "scalp" and b is not None and not self.guard_fail \
                     and abs(self.pos.get(b.ticker, 0.0)) < 1e-9 and not self.entering and not self.exiting \
                     and now >= self.next_entry and now >= self.exit_retry:
-                d = self.scalp_signal(now, b, fair)
+                d = self.scalp_signal(now, b)
                 if d:
                     asyncio.create_task(self.taker_entry(b, d, self.last_signal))
             elif b is not None and not self.guard_fail and a.take_exits \
@@ -1075,15 +1077,15 @@ def main():
                     help="close by taking Kalshi's price when it beats fair by fee + this")
     ap.add_argument("--strategy", choices=["mm", "scalp"], default="mm",
                     help="mm = market making; scalp = momentum micro-scalps")
-    ap.add_argument("--scalp-window", type=float, default=2.0, help="seconds the move is measured over")
-    ap.add_argument("--scalp-k", type=float, default=2.5, help="move must exceed k x sigma1s x sqrt(window)")
-    ap.add_argument("--scalp-dfair", type=float, default=0.03, help="fair value must move at least this much")
-    ap.add_argument("--scalp-edge", type=float, default=0.01, help="fair beyond Kalshi's price by fee + this")
-    ap.add_argument("--scalp-tp", type=float, default=0.03, help="take-profit distance from entry ($)")
-    ap.add_argument("--scalp-stall", type=float, default=1.5, help="exit if no progress over N seconds")
-    ap.add_argument("--scalp-grace", type=float, default=1.0, help="seconds after entry before stall checks")
-    ap.add_argument("--scalp-min-time", type=float, default=120, help="no entries with less time left")
-    ap.add_argument("--scalp-cooldown", type=float, default=3.0, help="seconds between entries")
+    ap.add_argument("--scalp-window", type=float, default=3.0, help="seconds the BRTI move is measured over")
+    ap.add_argument("--scalp-k", type=float, default=2.0, help="move must be k x BRTI's normal move")
+    ap.add_argument("--scalp-consistency", type=float, default=0.6,
+                    help="share of 0.2 s steps going the move's way (size behind it, not one print)")
+    ap.add_argument("--scalp-tp", type=float, default=0.01, help="resting sell this far above entry (1c or 2c)")
+    ap.add_argument("--scalp-stall", type=float, default=1.0, help="get out if BRTI makes no progress over N s")
+    ap.add_argument("--scalp-grace", type=float, default=0.5, help="seconds after entry before the stall check")
+    ap.add_argument("--scalp-min-time", type=float, default=90, help="no entries in the last N seconds")
+    ap.add_argument("--scalp-cooldown", type=float, default=2.0, help="seconds between scalps")
     ap.add_argument("--hold-soft", type=float, default=8,
                     help="after N s holding, the closing order goes to the front of Kalshi's book")
     ap.add_argument("--hold-max", type=float, default=20,
