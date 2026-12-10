@@ -116,6 +116,13 @@ class _Binance(Feed):
             self.b.overlay_top("bid", t["b"], t["B"])
             self.b.overlay_top("ask", t["a"], t["A"])
 
+    def _on_trade(self, d):
+        # m = buyer is the maker, so the taker sold
+        flags = {}
+        if d.get("X") in ("INSURANCE_FUND", "ADL"):  # futures liquidation / auto-deleverage fills
+            flags["liquidation"] = d["X"].lower()
+        self.trade(self.LABEL, d["p"], d["q"], "sell" if d["m"] else "buy", d["t"], d["T"] / 1000, **flags)
+
     def _on_ticker(self, d):
         self.tick = d
         if self.synced and d["u"] > (self.book_u or 0):
@@ -132,7 +139,7 @@ class BinanceSpot(_Binance):
 
     def streams(self):
         s = self.SYMBOL.lower()
-        return [f"{s}@depth@100ms", f"{s}@bookTicker"]
+        return [f"{s}@depth@100ms", f"{s}@bookTicker", f"{s}@trade"]
 
     def _check_chain(self, d):
         if d["U"] != self.book_u + 1:
@@ -142,6 +149,8 @@ class BinanceSpot(_Binance):
         stream, d = m.get("stream", ""), m.get("data", {})
         if stream.endswith("@bookTicker"):
             self._on_ticker(d)
+        elif d.get("e") == "trade":
+            self._on_trade(d)
         elif d.get("e") == "depthUpdate":
             if not self.synced:
                 self.buffer.append(d)
@@ -166,7 +175,7 @@ class BinancePerp(_Binance):
 
     def streams(self):
         s = self.SYMBOL.lower()
-        out = [f"{s}@depth@0ms", f"{s}@bookTicker"]
+        out = [f"{s}@depth@0ms", f"{s}@bookTicker", f"{s}@trade"]
         if self.partial:
             out.append(f"{s}@depth{self.PARTIAL_DEPTH}@100ms")
         return out
@@ -190,6 +199,9 @@ class BinancePerp(_Binance):
         stream, d = m.get("stream", ""), m.get("data", {})
         if stream.endswith("@bookTicker"):
             self._on_ticker(d)
+            return
+        if d.get("e") == "trade":
+            self._on_trade(d)
             return
         if d.get("e") != "depthUpdate":
             return
@@ -234,7 +246,8 @@ class _Bybit(Feed):
         self.main_seq = None
         self.top = {"b": [], "a": [], "seq": None}
         await ws.send(json.dumps({"op": "subscribe", "args": [
-            f"orderbook.{self.DEPTH}.{self.SYMBOL}", f"orderbook.1.{self.SYMBOL}"]}))
+            f"orderbook.{self.DEPTH}.{self.SYMBOL}", f"orderbook.1.{self.SYMBOL}",
+            f"publicTrade.{self.SYMBOL}"]}))
 
     async def keepalive(self, ws):
         while True:
@@ -255,6 +268,11 @@ class _Bybit(Feed):
             self.last_error = m.get("ret_msg", str(m))
             return
         topic = m.get("topic", "")
+        if topic.startswith("publicTrade."):
+            for t in m["data"]:  # S = taker side
+                flags = {"block_trade": True} if t.get("BT") else {}
+                self.trade(self.LABEL, t["p"], t["v"], t["S"].lower(), t["i"], t["T"] / 1000, **flags)
+            return
         if not topic.startswith("orderbook."):
             return
         d = m["data"]
@@ -312,6 +330,7 @@ class Deribit(Feed):
 
     def __init__(self, quotes, books):
         self.interval = "raw"
+        self.trade_interval = "raw"
         super().__init__(quotes, books)
 
     def make_pairs(self):
@@ -321,12 +340,18 @@ class Deribit(Feed):
     def channel(self):
         return f"book.{self.INSTRUMENT}.{self.interval}"
 
+    @property
+    def trade_channel(self):
+        return f"trades.{self.INSTRUMENT}.{self.trade_interval}"
+
     async def subscribe(self, ws):
         self.change_id = None
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "public/set_heartbeat",
                                   "params": {"interval": 30}}))
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "public/subscribe",
                                   "params": {"channels": [self.channel]}}))
+        await ws.send(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "public/subscribe",
+                                  "params": {"channels": [self.trade_channel]}}))
 
     async def handle(self, ws, m):
         if m.get("id") == 2:
@@ -336,12 +361,30 @@ class Deribit(Feed):
                     raise Resync("raw book refused; using 100ms")
                 self.last_error = str(m.get("error", m))[:200]
             return
+        if m.get("id") == 4:
+            if "error" in m or self.trade_channel not in (m.get("result") or []):
+                if self.trade_interval == "raw":
+                    self.trade_interval = "100ms"
+                    raise Resync("raw trades refused; using 100ms")
+                self.last_error = str(m.get("error", m))[:200]
+            return
         method = m.get("method")
         if method == "heartbeat":
             if m["params"].get("type") == "test_request":
                 await ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "public/test", "params": {}}))
             return
         if method != "subscription":
+            return
+        if m["params"]["channel"].startswith("trades."):
+            # amount is USD notional (same unit as the book); direction = taker side
+            for t in m["params"]["data"]:
+                flags = {}
+                if t.get("block_trade_id"):
+                    flags["block_trade"] = True   # negotiated off-book; can print away from market
+                if t.get("liquidation"):
+                    flags["liquidation"] = t["liquidation"]
+                self.trade(self.LABEL, t["price"], t["amount"], t["direction"], t["trade_id"],
+                           t["timestamp"] / 1000, **flags)
             return
         d = m["params"]["data"]
         b = self.book(self.LABEL)

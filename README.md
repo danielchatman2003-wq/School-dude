@@ -45,6 +45,37 @@ needs no REST call, so it works anywhere its WebSocket does.
 
 itBit/Paxos was suspended as a constituent effective 27 Jul 2026, so it is not included.
 
+## Trades
+
+Every market above also streams its trades (same connection as the book where the
+venue allows it), normalised to one format and written with `--trades FILE`:
+
+```json
+{"exchange": "coinbase", "pair": "BTC/USD", "price": 47375.68, "qty": 0.0053, "side": "sell",
+ "trade_id": "1181221713", "exch_ts": 1796929547.013494, "recv_ts": 1796929547.099016}
+```
+
+- `side` is always the **taker** (aggressor) side. Coinbase publishes the maker side; it is flipped.
+- `qty` is in the venue's book unit: BTC, except Deribit BTC-PERPETUAL (USD notional).
+- Trades from before startup are dropped and trade ids are de-duplicated, so a
+  reconnect fills gaps from the venue's replayed recent trades without duplicates.
+- Extra flags: `block_trade` (Deribit, Bybit: off-book, can print away from the
+  market, excluded from the on-screen stats), `liquidation` (Deribit, Binance
+  futures), `side_inferred` (LMAX).
+
+| Venue | Trade feed |
+|-------|-----------|
+| Bitstamp | `live_trades` |
+| Kraken | v2 `trade` |
+| Gemini | v2 `trade` (from the `l2` subscription) |
+| Crypto.com | `trade.BTC_USD` |
+| Coinbase | Advanced Trade `market_trades` |
+| Bullish | `anonymousTrades` (separate trades endpoint) |
+| LMAX | public `TICKER`, sent once per trade; no aggressor side, so it is inferred from bid/ask |
+| Binance | `@trade` (spot and perp) |
+| Bybit | `publicTrade` |
+| Deribit | `trades.BTC-PERPETUAL.raw` |
+
 ## Run
 
 ```bash
@@ -61,12 +92,14 @@ Options:
 - `--exchanges kraken binance deribit`: only some venues.
 - `--cf-only`: only the 7 CF constituents.
 - `--jsonl books.jsonl --levels 25`: append a snapshot of every book (top N levels per side) each `--interval` seconds (default 0.1 s; also the screen refresh rate).
+- `--trades trades.jsonl`: write every trade from every venue as it arrives.
 - `--ticks ticks.jsonl`: write **every** book update the moment it arrives (best bid/ask by default; `--tick-levels 10` for more depth). Each line has `recv_ts` (local) and `exch_ts` (exchange timestamp, when the feed sends one).
 - `--duration 60`: stop after 60 s.
 - `--quiet`: don't print the table.
 
 The table shows best bid/ask, spread, depth held per side, updates/s, data age
-and latency (local receive time minus exchange timestamp; needs an NTP-synced clock) per venue, plus the best bid and best ask across the CF constituents' BTC/USD books.
+and latency (local receive time minus exchange timestamp; needs an NTP-synced clock), plus the
+last trade, its taker side, trades in the last minute and taker buy/sell volume in the last minute, per venue, plus the best bid and best ask across the CF constituents' BTC/USD books.
 Each feed reconnects automatically and rebuilds its book from a fresh snapshot.
 
 For the lowest latency, run it on a machine close to the exchanges (most run in

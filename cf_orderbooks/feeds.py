@@ -29,6 +29,7 @@ from datetime import datetime
 
 import websockets
 
+from . import trades
 from .book import Book
 
 try:
@@ -66,6 +67,7 @@ class Feed:
         self.connected = False
         self.reconnects = 0
         self.last_error = ""
+        self.started = time.time()  # trades older than this are history, not live
         self.pairs = self.make_pairs()
         for pair in self.pairs.values():
             books[(self.name, pair)] = Book(self.name, pair, self.max_depth())
@@ -76,6 +78,10 @@ class Feed:
 
     def max_depth(self):
         return None
+
+    def trade(self, pair, price, qty, side, trade_id, exch_ts, **extra):
+        """Report one trade (side = taker side, "buy"/"sell")."""
+        trades.emit(self.name, pair, price, qty, side, trade_id, exch_ts, self.started, **extra)
 
     def book(self, pair) -> Book:
         return self.books[(self.name, pair)]
@@ -159,8 +165,17 @@ class Kraken(Feed):
             "method": "subscribe",
             "params": {"channel": "book", "symbol": list(self.sym), "depth": self.DEPTH},
         }))
+        await ws.send(json.dumps({
+            "method": "subscribe",
+            "params": {"channel": "trade", "symbol": list(self.sym), "snapshot": False},
+        }))
 
     async def handle(self, ws, m):
+        if m.get("channel") == "trade":
+            for t in m.get("data", []):
+                self.trade(self.sym[t["symbol"]], t["price"], t["qty"], t["side"],
+                           t["trade_id"], iso_ts(t["timestamp"]))
+            return
         if m.get("channel") != "book":
             if m.get("success") is False:
                 self.last_error = str(m.get("error"))
@@ -192,7 +207,7 @@ class Coinbase(Feed):
     async def subscribe(self, ws):
         self.sym = {f"BTC-{q}": f"BTC/{q}" for q in self.quotes}
         self.seq = None
-        for channel in ("level2", "heartbeats"):
+        for channel in ("level2", "market_trades", "heartbeats"):
             await ws.send(json.dumps({
                 "type": "subscribe", "product_ids": list(self.sym), "channel": channel,
             }))
@@ -207,6 +222,16 @@ class Coinbase(Feed):
             if self.seq is not None and seq != self.seq + 1:
                 raise Resync(f"sequence gap {self.seq} -> {seq}")
             self.seq = seq
+        if m.get("channel") == "market_trades":
+            for ev in m["events"]:
+                if ev["type"] != "update":  # the snapshot is recent history
+                    continue
+                for t in ev["trades"]:
+                    # Coinbase reports the MAKER side; flip it to the taker side
+                    side = "sell" if t["side"] == "BUY" else "buy"
+                    self.trade(self.sym[t["product_id"]], t["price"], t["size"], side,
+                               t["trade_id"], iso_ts(t["time"]))
+            return
         if m.get("channel") != "l2_data":
             return
         ts = iso_ts(m["timestamp"]) if m.get("timestamp") else None
@@ -304,6 +329,9 @@ class Bitstamp(Feed):
         if st["crossed_at"] is not None and mts > st["crossed_at"]:
             self._uncross(st)
         if ev == "trade":
+            if st["seeded"]:
+                self.trade(st["pair"], d["price_str"], d["amount_str"],
+                           "buy" if d["type"] == 0 else "sell", d["id"], mts / 1e6)
             # remove a resting order that this trade filled completely
             amt = float(d["amount_str"])
             for oid in (d["buy_order_id"], d["sell_order_id"]):
@@ -361,6 +389,10 @@ class Bitstamp(Feed):
             d = m["data"]
             if not st["seeded"]:
                 st["buffer"].append((ev, d))
+                if ev == "trade":  # still a live trade, even before the book is seeded
+                    self.trade(st["pair"], d["price_str"], d["amount_str"],
+                               "buy" if d["type"] == 0 else "sell", d["id"],
+                               int(d["microtimestamp"]) / 1e6)
             else:
                 self._event(st, ev, d)
                 self._publish(st, int(d["microtimestamp"]))
@@ -395,6 +427,10 @@ class Gemini(Feed):
         }))
 
     async def handle(self, ws, m):
+        if m.get("type") == "trade":  # side is the taker side
+            self.trade(self.sym[m["symbol"]], m["price"], m["quantity"], m["side"],
+                       m["tid"], m["timestamp"] / 1000)
+            return
         if m.get("type") != "l2_updates":
             if m.get("result") == "error":
                 self.last_error = m.get("message", str(m))
@@ -425,7 +461,8 @@ class CryptoCom(Feed):
             "id": 1,
             "method": "subscribe",
             "params": {
-                "channels": [f"book.{s}.{self.DEPTH}" for s in self.sym],
+                "channels": [f"book.{s}.{self.DEPTH}" for s in self.sym]
+                            + [f"trade.{s}" for s in self.sym],
                 "book_subscription_type": "SNAPSHOT_AND_UPDATE",
                 "book_update_frequency": 10,
             },
@@ -443,6 +480,10 @@ class CryptoCom(Feed):
         if not r or r.get("instrument_name") not in self.sym:
             return
         inst = r["instrument_name"]
+        if r.get("channel") == "trade":
+            for t in r.get("data", []):
+                self.trade(self.sym[inst], t["p"], t["q"], t["s"].lower(), t["d"], t["t"] / 1000)
+            return
         b = self.book(self.sym[inst])
         for d in r.get("data", []):
             ts = d["t"] / 1000 if "t" in d else None
@@ -477,12 +518,23 @@ class LMAX(Feed):
         self.sym = {f"btc-{q.lower()}": f"BTC/{q}" for q in self.quotes}
         await ws.send(json.dumps({
             "type": "SUBSCRIBE",
-            "channels": [{"name": "ORDER_BOOK", "instruments": list(self.sym)}],
+            "channels": [{"name": "ORDER_BOOK", "instruments": list(self.sym)},
+                         {"name": "TICKER", "instruments": list(self.sym)}],
         }))
 
     async def handle(self, ws, m):
         if m.get("type") == "ERROR" or "error_code" in m:
             self.last_error = str(m)[:200]
+            return
+        if m.get("type") == "TICKER" and m.get("instrument_id") in self.sym:
+            # one TICKER per trade; LMAX doesn't publish the aggressor side, so infer
+            # it from whether the trade printed nearer the ask or the bid
+            p, bid, ask = float(m["last_price"]), m.get("best_bid"), m.get("best_ask")
+            side = None
+            if bid and ask:
+                side = "buy" if abs(p - float(ask)) <= abs(p - float(bid)) else "sell"
+            self.trade(self.sym[m["instrument_id"]], p, m["last_quantity"], side,
+                       m["trade_id"], iso_ts(m["timestamp"]), side_inferred=True)
             return
         if m.get("type") != "ORDER_BOOK" or m.get("instrument_id") not in self.sym:
             return
@@ -530,5 +582,44 @@ class Bullish(Feed):
         self.book(self.sym[d["symbol"]]).replace(pairs(d["bids"]), pairs(d["asks"]), ts)
 
 
+class BullishTrades(Feed):
+    """Bullish public `anonymousTrades` (separate endpoint from the order book)."""
+
+    name = "bullish"
+    url = "wss://api.exchange.bullish.com/trading-api/v1/market-data/trades"
+    _ids = itertools.count(1)
+
+    def make_pairs(self):
+        self.sym = {f"BTC{q}": f"BTC/{q}" for q in self.quotes}
+        return {}  # trades only, no book
+
+    async def subscribe(self, ws):
+        for s in self.sym:
+            await ws.send(json.dumps({
+                "jsonrpc": "2.0", "type": "command", "method": "subscribe",
+                "params": {"topic": "anonymousTrades", "symbol": s},
+                "id": str(next(self._ids)),
+            }))
+
+    keepalive = Bullish.keepalive
+    stall_timeout = 600  # trades can be quiet; keepalive pings keep the socket open
+
+    async def handle(self, ws, m):
+        if "error" in m:
+            self.last_error = str(m["error"])[:200]
+            return
+        d = m.get("data")
+        if m.get("dataType") != "V1TAAnonymousTradeUpdate" or not d:
+            return
+        if m.get("type") == "snapshot":  # recent history
+            return
+        for t in d.get("trades", []):
+            if t.get("symbol") in self.sym:
+                self.trade(self.sym[t["symbol"]], t["price"], t["quantity"], t["side"].lower(),
+                           t["tradeId"], int(t["createdAtTimestamp"]) / 1000)
+
+
 # CF Benchmarks BTC constituents: venue -> feed class
 FEEDS = {f.name: f for f in (Bitstamp, Bullish, Coinbase, CryptoCom, Gemini, Kraken, LMAX)}
+# extra connections some venues need (venue -> feed classes)
+CF_EXTRA_CONNECTIONS = {"bullish": [BullishTrades]}

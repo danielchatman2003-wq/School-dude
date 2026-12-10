@@ -6,6 +6,7 @@
     python -m cf_orderbooks --jsonl books.jsonl --levels 20 --duration 60
     python -m cf_orderbooks --ticks ticks.jsonl          # every single book update
     python -m cf_orderbooks --ticks ticks.jsonl --tick-levels 10 --quiet
+    python -m cf_orderbooks --trades trades.jsonl        # every trade, every venue
     python -m cf_orderbooks --cf-only                    # just the 7 CF constituents
     python -m cf_orderbooks --exchanges binance bybit deribit
 """
@@ -18,7 +19,8 @@ import sys
 import time
 
 from .constituents import constituents
-from .feeds import FEEDS
+from . import trades as trades_mod
+from .feeds import CF_EXTRA_CONNECTIONS, FEEDS
 from .feeds_extra import EXTRA_VENUES
 
 try:
@@ -58,13 +60,23 @@ def latencies(books):
     return _lat
 
 
+def trade_cols(k, now):
+    t = trades_mod.TRADES.get(k)
+    if t is None or t.last_price is None:
+        return f"{'-':>12} {'-':>4} {'0':>6} {'-':>11} {'-':>11}"
+    n, buy, sell = t.rolling(now)
+    side = {"buy": "B", "sell": "S"}.get(t.last_side, "?")
+    return f"{t.last_price:>12g} {side:>4} {n:>6} {buy:>11.4f} {sell:>11.4f}"
+
+
 def render(feeds, books):
     now = time.time()
     rate = rates(books, now)
     lat = latencies(books)
     rows = []
     hdr = f"{'exchange':<10} {'pair':<8} {'bid':>12} {'ask':>12} {'spread':>9} {'bps':>6} " \
-          f"{'bid lvls':>8} {'ask lvls':>8} {'upd/s':>7} {'age ms':>7} {'lat ms':>7}  status"
+          f"{'bid lvls':>8} {'ask lvls':>8} {'upd/s':>7} {'age ms':>7} {'lat ms':>7} " \
+          f"{'last trade':>12} {'side':>4} {'trd/1m':>6} {'buy vol 1m':>11} {'sell vol 1m':>11}  status"
     rows.append(hdr)
     rows.append("-" * len(hdr))
     for k, b in sorted(books.items()):
@@ -81,7 +93,8 @@ def render(feeds, books):
             f"{f'{bps:.2f}' if bps is not None else '-':>6} "
             f"{len(b.bids):>8} {len(b.asks):>8} {rate[(ex, pair)]:>7.1f} "
             f"{f'{(now - b.last_ts) * 1000:.0f}' if b.last_ts else '-':>7} "
-            f"{f'{lat[k]:.0f}' if lat.get(k) is not None else '-':>7}  {status}"
+            f"{f'{lat[k]:.0f}' if lat.get(k) is not None else '-':>7} "
+            f"{trade_cols(k, now)}  {status}"
         )
     # consolidated view across the CF constituents' BTC/USD books
     usd = [b for (ex, p), b in books.items() if p == "BTC/USD" and b.bids and b.asks and ex in FEEDS]
@@ -108,6 +121,7 @@ async def main():
     ap.add_argument("--ticks", help="append EVERY book update to this JSON-lines file (as it happens)")
     ap.add_argument("--tick-levels", type=int, default=1,
                     help="levels per side in each --ticks line (default 1 = best bid/ask)")
+    ap.add_argument("--trades", help="append EVERY trade from every venue to this JSON-lines file")
     ap.add_argument("--duration", type=float, help="stop after N seconds")
     ap.add_argument("--quiet", action="store_true", help="don't print the table")
     args = ap.parse_args()
@@ -125,6 +139,7 @@ async def main():
     for ex in chosen:
         if ex in cons:
             feed_list.append(FEEDS[ex](cons[ex], books))
+            feed_list.extend(cls(cons[ex], books) for cls in CF_EXTRA_CONNECTIONS.get(ex, []))
         else:
             feed_list.extend(cls(None, books) for cls in EXTRA_VENUES[ex])
     # (exchange, pair) -> the feed that maintains that book
@@ -139,6 +154,9 @@ async def main():
 
         for b in books.values():
             b.listener = on_update
+    trade_out = open(args.trades, "a", buffering=1 << 20) if args.trades else None
+    if trade_out:
+        trades_mod.SINK = lambda rec: trade_out.write(dumps(rec) + "\n")
     tasks = [asyncio.create_task(f.run()) for f in feed_list]
     out = open(args.jsonl, "a") if args.jsonl else None
     start = time.time()
@@ -162,6 +180,8 @@ async def main():
                 out.flush()
             if ticks:
                 ticks.flush()
+            if trade_out:
+                trade_out.flush()
     finally:
         if tty and not args.quiet:
             sys.stdout.write("\033[?25h\n")
@@ -172,6 +192,8 @@ async def main():
             out.close()
         if ticks:
             ticks.close()
+        if trade_out:
+            trade_out.close()
 
 
 if __name__ == "__main__":
