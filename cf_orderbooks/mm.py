@@ -564,8 +564,10 @@ class Trader:
         self.last_vol_ratio = sig / base if base else 1.0
         k_bid, k_ask = b.yes_bid(), b.yes_ask()
         spread = (k_ask - k_bid) if k_bid is not None and k_ask is not None else None
+        cd, cdesc = self.candle_setup(now)
+        self.last_candle = (cd, cdesc)
         state = "CHOP" if er < a.scalp_er else ("UP" if d > 0 else "DOWN")
-        self.last_signal = (f"{state}  BRTI {net:+.2f}$/{a.scalp_regime:g}s  clean {er:.0%} (need {a.scalp_er:.0%})"
+        self.last_signal = (f"{state}  candles: {cdesc}\n          BRTI {net:+.2f}$/{a.scalp_regime:g}s  clean {er:.0%} (need {a.scalp_er:.0%})"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
@@ -573,10 +575,51 @@ class Trader:
         if spread is None or spread > 0.01 + 1e-9:
             return 0
         if er < a.scalp_er or abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
-                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
+                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen or cd != d:
             return 0
         price = k_bid if d > 0 else k_ask
         return d if 0.05 <= price <= 0.95 else 0
+
+    def candles(self, now):
+        """BRTI candles of --candle-secs: list of (open, high, low, close, mid) for completed
+        candles (oldest first) plus the one still forming."""
+        cs = self.a.candle_secs
+        cur = int(now // cs)
+        buckets = {}
+        for t, p in self.brti_hist:
+            k = int(t // cs)
+            if k > cur - self.a.candle_count - 2:
+                buckets.setdefault(k, []).append(p)
+        out = []
+        for k in sorted(buckets):
+            v = buckets[k]
+            hi, lo = max(v), min(v)
+            out.append((k, v[0], hi, lo, v[-1], (hi + lo) / 2))
+        done = [c[1:] for c in out if c[0] < cur]
+        forming = next((c[1:] for c in out if c[0] == cur), None)
+        return done, forming
+
+    def candle_setup(self, now):
+        """+1 bullish continuation, -1 bearish, 0 none, and a short description.
+        Bullish: the last --candle-count completed candles each made a higher high AND a
+        higher low, each closed above its own midpoint (high+low)/2, and the price now is
+        above the last candle's high (continuing). Bearish is the mirror image."""
+        n = self.a.candle_count
+        done, forming = self.candles(now)
+        p = self.rep.value
+        if len(done) < n + 1 or p is None:
+            return 0, "building candles"
+        c = done[-(n + 1):]       # n candles plus the one before them for the first comparison
+        up = all(c[i][1] > c[i - 1][1] and c[i][2] > c[i - 1][2] and c[i][3] > c[i][4] for i in range(1, n + 1))
+        dn = all(c[i][1] < c[i - 1][1] and c[i][2] < c[i - 1][2] and c[i][3] < c[i][4] for i in range(1, n + 1))
+        last = c[-1]
+        desc = "  ".join(f"[H{x[1] % 1000:.0f} L{x[2] % 1000:.0f} M{x[4] % 1000:.0f} C{x[3] % 1000:.0f}]" for x in c[1:])
+        if up and p > last[1]:
+            return 1, f"bull continuation {desc} now {p % 1000:.0f} > high"
+        if dn and p < last[2]:
+            return -1, f"bear continuation {desc} now {p % 1000:.0f} < low"
+        state = "HH/HL" if up else ("LH/LL" if dn else "no structure")
+        return 0, f"{state} {desc} now {p % 1000:.0f}"
 
     def scalp_target_c(self):
         """1 cent normally, 2 cents when volatility is high."""
@@ -641,6 +684,14 @@ class Trader:
                     print(f"SCALP move reversed (BRTI gave back ${give_back:.2f}): sell moved to the entry price",
                           flush=True)
             self.scalp_signal(now, b)           # keep reading the market while we hold
+            done, _ = self.candles(now)
+            if done and p_now is not None and not self.scalp_scratch:
+                mid = done[-1][4]
+                dd = self.scalp_dir or (1 if inv > 0 else -1)
+                if (p_now - mid) * dd < 0:
+                    self.scalp_scratch = True
+                    print(f"SCALP candle structure broke (BRTI {p_now:,.2f} through last candle mid {mid:,.2f}):"
+                          f" sell moved to the entry price", flush=True)
             if self.last_signal.startswith("CHOP") and not self.scalp_scratch:
                 self.scalp_scratch = True
                 print("SCALP window turned choppy: sell moved to the entry price", flush=True)
@@ -1165,9 +1216,12 @@ def main():
                     help="close by taking Kalshi's price when it beats fair by fee + this")
     ap.add_argument("--strategy", choices=["mm", "scalp"], default="mm",
                     help="mm = market making; scalp = momentum micro-scalps")
+    ap.add_argument("--candle-secs", type=float, default=10.0, help="BRTI candle length in seconds")
+    ap.add_argument("--candle-count", type=int, default=3,
+                    help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
-    ap.add_argument("--scalp-er", type=float, default=0.5,
+    ap.add_argument("--scalp-er", type=float, default=0.4,
                     help="clean-move ratio (net / total path) needed; below it the window is chopping")
     ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
     ap.add_argument("--scalp-avg-trend", type=float, default=2.0,
