@@ -852,6 +852,30 @@ class Scalper:
                     self.entry_order = await self.post(o.side, touch, a.size, "entry")
             return
 
+        if self.entry_order and a.mode == "breakout":
+            o = self.entry_order
+            d = 1 if o.side == "bid" else -1
+            if o.filled >= o.count or o.done:
+                self.entry_order = None
+                return
+            ft = self.sig.get("fair_trend") or fair
+            touch = yb if d > 0 else ya
+            still = d * (ft - o.price) >= a.edge and bk[0] != -d
+            if not still or now - o.t > a.maker_wait or T < a.no_entry_last or self.halted:
+                await self.cancel(o)
+                self.entry_order = None
+                if not self.pos:
+                    self.cooldown_until = now + a.cooldown
+                return
+            # Kalshi starts repricing toward us: move our bid/offer up with the touch while the edge holds
+            if d * (touch - o.price) > 1e-9 and now - o.t >= a.repeg and not o.filled \
+                    and d * (ft - touch) >= a.edge and self.can_send(now):
+                await self.cancel(o)
+                self.entry_order = None
+                if not self.pos and o.filled == 0:
+                    self.entry_order = await self.post(o.side, touch, a.size, "entry")
+            return
+
         if self.entry_order:
             o = self.entry_order
             d = 1 if o.side == "bid" else -1
@@ -1001,8 +1025,10 @@ class Scalper:
             px = min(px, g.move(ya, -1)) if d > 0 else max(px, g.move(yb, 1))
             if not a.pmin <= px <= a.pmax:
                 return
-            edge = d * (fair - px)
+            f_used = (self.sig.get("fair_trend") or fair) if a.mode == "breakout" else fair
+            edge = d * (f_used - px)
             if edge >= a.edge:
+                self.last_dir, self.last_dir_t = d, now
                 print(f"{ts()} SIGNAL {'YES' if d > 0 else 'NO'} maker @ {px:.4f}, edge {edge:+.4f}")
                 self.entry_order = await self.post("bid" if d > 0 else "ask", px, a.size, "entry")
                 if not self.entry_order:
