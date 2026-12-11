@@ -587,10 +587,37 @@ class Scalper:
 
     def on_roll(self, old, new):
         if self.pos and self.ticker == old:
-            print(f"WARNING: {old} closed with position {self.pos} open; it settles at expiry")
-            self.write({"src": "unclosed_at_roll", "market": old, "pos": self.pos, "entry": self.entry})
+            print(f"{ts()} HOLDING TO SETTLEMENT: {old} closed with {'YES' if self.pos > 0 else 'NO'} "
+                  f"{abs(self.pos)} @ {self.entry:.4f}; waiting for the result")
+            self.write({"src": "held_to_settle", "market": old, "pos": self.pos, "entry": self.entry})
+            asyncio.get_running_loop().create_task(self.settle(old, self.pos, self.cash, self.fees_open))
             self.pos, self.cash, self.fees_open, self.entry = 0, 0.0, 0.0, None
+            self.best = self.stop_since = self.flip_since = None
         self.entry_order = self.exit_order = None
+
+    async def settle(self, ticker, pos, cash, fees):
+        """Book a position held through the close once Kalshi publishes the result
+        (YES pays $1, NO pays $0 in YES terms; no fee at settlement)."""
+        for _ in range(120):
+            await asyncio.sleep(10)
+            try:
+                m = await asyncio.to_thread(lambda: json.loads(urllib.request.urlopen(
+                    f"{kx.REST}/markets/{ticker}", timeout=10).read())["market"])
+            except Exception:  # noqa: BLE001
+                continue
+            if m.get("result") in ("yes", "no"):
+                pay = 1.0 if m["result"] == "yes" else 0.0
+                pnl = cash + pos * pay - fees
+                self.pnl += pnl
+                self.trades.append(pnl)
+                print(f"{ts()} SETTLED {ticker}: result {m['result'].upper()} -> pnl ${pnl:+.2f} | "
+                      f"session ${self.pnl:+.2f} in {len(self.trades)} trades")
+                self.write({"src": "trade", "pnl": pnl, "settled": m["result"], "market": ticker, "session": self.pnl})
+                if -self.pnl >= self.a.max_loss and not self.halted:
+                    self.halted = f"session loss ${-self.pnl:.2f} >= --max-loss ${self.a.max_loss:.2f}"
+                    print("HALTED:", self.halted)
+                return
+        print(f"WARNING: no result for {ticker} after 20 min; not booked")
 
     def book_fill(self, qty, price, fee, how):
         """qty > 0 bought YES, qty < 0 sold YES."""
@@ -759,6 +786,8 @@ class Scalper:
             self.stop_since = (self.stop_since or now) if stop_now else None
             self.flip_since = (self.flip_since or now) if flip_now else None
             reason = None
+            if T < a.settle_hold:
+                return               # final stretch: the average is locking in; ride it to settlement
             if T < a.flatten:
                 reason = "flatten before close"
             elif mid_move <= -a.hard_stop:
@@ -813,9 +842,16 @@ class Scalper:
             if not a.pmin <= px <= a.pmax:
                 return
             edge = d * (fair - px) - taker_fee(px, a.size) / a.size
-            count = int(min(a.size, depth or 0))
+            count = int(min(a.size, depth or 0)) if a.mode == "fast" else a.size
             if edge >= a.edge and count >= 1:
-                lim = self.grid().move(px, d * a.slip)
+                if a.mode == "breakout":
+                    # limit at the worst price that still leaves --edge after the fee: the IOC
+                    # takes every level up to there in one shot
+                    worst = fair - d * (a.edge + taker_fee(px, a.size) / a.size)
+                    lim = self.grid().snap(worst, d < 0)
+                    lim = max(lim, px) if d > 0 else min(lim, px)
+                else:
+                    lim = self.grid().move(px, d * a.slip)
                 why = " ".join(f"{k} {v:+.2f}" for k, v in info.items())
                 print(f"{ts()} SIGNAL {'YES' if d > 0 else 'NO'} taker, edge {edge:+.4f} | {why}")
                 self.write({"src": "signal", "dir": d, "edge": edge, "price": px, "fair": fair, **info})
@@ -976,9 +1012,11 @@ if __name__ == "__main__":
     g.add_argument("--exit-edge", type=float, default=0.0, help="taker exit: when fair - price <= this")
     g.add_argument("--reverse", type=float, default=1.0, help="exit when momentum reverses by this x --mom")
     g.add_argument("--max-hold", type=float, default=90, help="s")
-    g.add_argument("--flatten", type=float, default=90, help="be flat this many s before close")
+    g.add_argument("--flatten", type=float, default=0, help="be flat this many s before close (0 = off)")
+    g.add_argument("--settle-hold", type=float, default=60,
+                   help="in the last N s, hold to settlement: no exits (the 60 s average is locking in)")
     g = ap.add_argument_group("filters")
-    g.add_argument("--no-entry-last", type=float, default=150, help="no entries in the last N s")
+    g.add_argument("--no-entry-last", type=float, default=3, help="no entries in the last N s")
     g.add_argument("--no-entry-first", type=float, default=30, help="no entries in the first N s")
     g.add_argument("--pmin", type=float, default=0.10)
     g.add_argument("--pmax", type=float, default=0.90)
