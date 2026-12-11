@@ -155,6 +155,32 @@ async def run(a, books, log):
                     print(f"{time.strftime('%H:%M:%S')} {pid} mid {mid:,.2f} | OBI1 {o1:+.3f} "
                           f"OBI{a.levels} {on:+.3f} OBI{a.bps:g}bp {ob:+.3f} | OFI {ofi:+.4f} "
                           f"MLOFI {mlofi:+.4f} | TFI {tfi:+.4f} vol {vol:.4f}")
+                    if a.book:
+                        print_book(b, a.book, pid)
+                        if log:
+                            bids = [(p, b.bids[p]) for p in b.bids.keys()[-a.book:][::-1]]
+                            asks = [(p, b.asks[p]) for p in b.asks.keys()[:a.book]]
+                            log.write(json.dumps({"src": "l2", "ts": now, "product": pid,
+                                                  "bids": bids, "asks": asks}) + "\n")
+
+
+def print_book(b, n, pid):
+    """Level 2 ladder: top n asks (highest first) over top n bids, with cumulative size."""
+    asks = [(p, b.asks[p]) for p in b.asks.keys()[:n]]
+    bids = [(p, b.bids[p]) for p in b.bids.keys()[-n:][::-1]]
+    print(f"  {pid} L2 ({len(b.bids)} bid / {len(b.asks)} ask levels)   price        size     cum")
+    cum, rows = 0.0, []
+    for p, q in asks:
+        cum += q
+        rows.append(f"  ASK  {p:>14,.2f} {q:>11.6f} {cum:>9.4f}")
+    print("\n".join(reversed(rows)))
+    if bids and asks:
+        print(f"  ---- spread {asks[0][0] - bids[0][0]:.2f} "
+              f"({(asks[0][0] - bids[0][0]) / bids[0][0] * 1e4:.2f} bp) ----")
+    cum = 0.0
+    for p, q in bids:
+        cum += q
+        print(f"  BID  {p:>14,.2f} {q:>11.6f} {cum:>9.4f}")
 
 
 async def main(a):
@@ -174,6 +200,8 @@ if __name__ == "__main__":
     ap.add_argument("--levels", type=int, default=10, help="levels per side for OBI(N) and MLOFI")
     ap.add_argument("--bps", type=float, default=10, help="band around the mid for OBI(bp)")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between prints")
+    ap.add_argument("--book", type=int, default=0, metavar="N",
+                    help="also print the level 2 ladder, N levels per side, every interval")
     ap.add_argument("--log")
     try:
         asyncio.run(main(ap.parse_args()))
