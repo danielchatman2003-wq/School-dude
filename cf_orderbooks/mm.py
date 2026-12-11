@@ -539,8 +539,8 @@ class Trader:
         sec = int(now)
         avg_now, n_now = self.rep.avg60(sec)
         avg_b, n_b = self.rep.avg60(sec - int(a.scalp_build))
-        if n_now < 60 or n_b < 60:
-            self.last_signal = f"60-RTI average not full yet ({n_now}/60)"
+        if n_now < 10 or n_b < 5:              # use whatever of the 60 we have after a restart
+            self.last_signal = f"60-RTI average warming up ({n_now}/60)"
             return 0
         pts = [p for t, p in self.brti_hist if now - t <= a.scalp_regime][::int(20 * a.chop_step)]  # every --chop-step s
         if len(pts) < a.scalp_regime / a.chop_step * 0.8:
@@ -622,9 +622,8 @@ class Trader:
                 or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         ok, why = self.context_ok(d, p_now, b)
-        self.last_signal += f"\n          CONTEXT {'OK' if ok else 'blocked: ' + why}"
-        if not ok:
-            return 0
+        # context is shown, not a gate: the user's rule is "direction is clear -> scalp it"
+        self.last_signal += f"\n          context {'agrees' if ok else 'note: ' + why}"
         price = k_bid if d > 0 else k_ask
         return d if 0.05 <= price <= 0.95 else 0
 
