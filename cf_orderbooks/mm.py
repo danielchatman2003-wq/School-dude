@@ -833,16 +833,15 @@ class Trader:
                     self.scalp_peak = p_now
                 give_back = (self.scalp_peak - p_now) * d
                 need = self.a.scalp_rev_k * sig * math.sqrt(self.a.scalp_window)
-                if give_back >= need and not self.scalp_scratch:
-                    self.scalp_scratch = True
-                    print(f"SCALP move reversed (BRTI gave back ${give_back:.2f}): sell moved to the entry price",
-                          flush=True)
+                if give_back >= need:
+                    return f"move reversed (BRTI gave back ${give_back:.2f})"   # out NOW, profit or loss
             self.scalp_signal(now, b)           # keep reading the market while we hold
             # 1m exits: forming candle shows a long opposing wick, momentum slowing, or the
             # last 1m structure broke (price back through the last 1m candle's midpoint)
             cs = getattr(self.ctx, "last", None) if self.ctx else None
             dd = self.scalp_dir or (1 if inv > 0 else -1)
-            if cs and cs["1m"]["ok"] and p_now is not None and not self.scalp_scratch:
+            grace = now - opened >= self.a.scalp_grace
+            if grace and cs and cs["1m"]["ok"] and p_now is not None:
                 why = None
                 fc = cs["1m"].get("forming")
                 if fc and fc["h"] > fc["l"]:
@@ -856,22 +855,17 @@ class Trader:
                 if (p_now - (lm["h"] + lm["l"]) / 2) * dd < 0:
                     why = why or "price back through the last 1m candle's midpoint"
                 if why:
-                    self.scalp_scratch = True
-                    print(f"SCALP {why}: sell moved to the entry price", flush=True)
+                    return why                          # out NOW, profit or loss
             # 3c STOP: Kalshi's price is 3 cents (or more) against our entry -> sell now
             kb, ka = b.yes_bid(), b.yes_ask()
             if inv > 0 and kb is not None and kb <= entry - self.a.scalp_stop + 1e-9:
                 return f"3c stop: bid {kb:.2f} vs entry {entry:.2f}"
             if inv < 0 and ka is not None and ka >= entry + self.a.scalp_stop - 1e-9:
                 return f"3c stop: ask {ka:.2f} vs entry {entry:.2f}"
-            if self.last_signal.startswith("CHOP") and not self.scalp_scratch:
-                self.scalp_scratch = True
-                print("SCALP window turned choppy: sell moved to the entry price", flush=True)
-            if now - opened > self.a.scalp_max_hold and not self.scalp_scratch:
-                self.scalp_scratch = True
-                print(f"SCALP held {now - opened:.0f}s: sell moved to the entry price", flush=True)
-            if not self.a.scalp_allow_loss:
-                return None
+            if grace and self.last_signal.startswith("CHOP"):
+                return "window turned choppy"
+            if now - opened > self.a.scalp_max_hold:
+                return f"held {now - opened:.0f}s - scalps are fast"
             if b.close_ts - now < self.a.taker_before:
                 return "window ending"
             return None
@@ -1030,7 +1024,7 @@ class Trader:
             print(f"EXIT ({why}) {b.ticker}: {side} {n:g} @ {price} -> status {st}, filled {p.get('fill_count')}", flush=True)
             # fills arrive on the private feed; if nothing filled, try again shortly
         finally:
-            self.exit_retry = now_s() + 1.0
+            self.exit_retry = now_s() + 0.3
             self.exiting = False
 
     # ---------------------------------------------------------------- paper fills
@@ -1111,12 +1105,12 @@ class Trader:
             if b is not None and b.close_ts - now < a.taker_before and b.close_ts > now + 1 \
                     and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and now - b.last_recv < 3 \
                     and not self.exiting and now >= self.exit_retry \
-                    and (a.strategy != "scalp" or a.scalp_allow_loss or self.exit_not_lower(b)):
+                    :
                 asyncio.create_task(self.taker_exit(b, "close"))
             elif b is not None and abs(self.pos.get(b.ticker, 0.0)) > 1e-9 and b.ticker in self.held \
                     and now - b.last_recv < 3 and not self.exiting and now >= self.exit_retry \
-                    and self.hold_breach(now, b, fair):
-                asyncio.create_task(self.taker_exit(b, self.hold_breach(now, b, fair)))
+                    and (why_out := self.hold_breach(now, b, fair)):
+                asyncio.create_task(self.taker_exit(b, why_out))
             elif a.strategy == "scalp" and b is not None and not self.guard_fail \
                     and abs(self.pos.get(b.ticker, 0.0)) < 1e-9 and not self.entering and not self.exiting \
                     and now >= self.next_entry and now >= self.exit_retry:
@@ -1443,7 +1437,9 @@ def main():
     ap.add_argument("--scalp-entry-ttl", type=float, default=2.0, help="maker entry rests this long after a signal")
     ap.add_argument("--scalp-rev-k", type=float, default=1.0,
                     help="direction lost if BRTI gives back k x its normal 3 s move from its best since entry")
-    ap.add_argument("--scalp-max-hold", type=float, default=60, help="after N s the sell drops to the entry price")
+    ap.add_argument("--scalp-max-hold", type=float, default=15, help="scalps are fast: after N s close at Kalshi's price")
+    ap.add_argument("--scalp-grace", type=float, default=1.5,
+                    help="candle/chop exits only after the position is this many seconds old")
     ap.add_argument("--scalp-allow-loss", action="store_true",
                     help="allow the final close in the last --taker-before seconds below entry")
     ap.add_argument("--scalp-min-time", type=float, default=90, help="no entries in the last N seconds")
