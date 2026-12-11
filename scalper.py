@@ -362,8 +362,8 @@ class LiveExec:
         return c
 
     def warm(self):
-        """Open the connection before trading starts."""
-        return self._request("GET", "/portfolio/balance")
+        """Open the connection before trading starts (not via balance: that allows 1 call/s)."""
+        return self._request("GET", "/portfolio/orders", query={"status": "resting", "limit": "1"})
 
     def _request(self, method, path, body=None, query=None):
         full = self.BASE + path

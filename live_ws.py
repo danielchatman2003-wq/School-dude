@@ -23,6 +23,7 @@ import base64
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -146,8 +147,19 @@ class Feed:
         await ws.send(json.dumps({"id": self.msg_id, "cmd": cmd, "params": params}))
 
     async def roll(self, ws):
-        m = await asyncio.to_thread(next_market) if not self.a.market else \
-            {"ticker": self.a.market, "close_time": None, "floor_strike": None}
+        """Switch to the open market that closes next. Tried at most every 2 s: right after a
+        close the next market can take a moment to be listed as open, and the REST API
+        rate-limits callers who keep asking."""
+        now = time.time()
+        if now < getattr(self, "next_roll_try", 0):
+            return
+        self.next_roll_try = now + 2
+        try:
+            m = await asyncio.to_thread(next_market) if not self.a.market else \
+                {"ticker": self.a.market, "close_time": None, "floor_strike": None}
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            print("market lookup failed, retrying in 2 s:", repr(e)[:120])
+            return
         if not m or (self.market and m["ticker"] == self.market["ticker"]):
             return
         old = self.market["ticker"] if self.market else None
@@ -174,7 +186,8 @@ class Feed:
             await self.roll(ws)
             next_print = time.time() + 1
             while True:
-                if self.market and self.market.get("close_time") and time.time() > iso(self.market["close_time"]) + 2:
+                if (not self.market and not self.a.market) or (
+                        self.market and self.market.get("close_time") and time.time() > iso(self.market["close_time"]) + 2):
                     await self.roll(ws)
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=0.2)
