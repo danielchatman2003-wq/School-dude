@@ -1452,10 +1452,10 @@ def main():
     ap.add_argument("--scalp-vol-hi", type=float, default=1.2, help="vol x its 15-min median for a 2c target")
     ap.add_argument("--scalp-tp-step", type=float, default=5.0, help="after N s held the target drops to 1c")
     ap.add_argument("--scalp-entry-ttl", type=float, default=2.0, help="maker entry rests this long after a signal")
-    ap.add_argument("--scalp-rev-k", type=float, default=1.0,
+    ap.add_argument("--scalp-rev-k", type=float, default=3.0,
                     help="direction lost if BRTI gives back k x its normal 3 s move from its best since entry")
     ap.add_argument("--scalp-max-hold", type=float, default=0, help="0 = no time exit (exits are price/flow based)")
-    ap.add_argument("--scalp-flow-exit", type=float, default=0.7,
+    ap.add_argument("--scalp-flow-exit", type=float, default=2.0,
                     help="exit when Kalshi's top-of-book queue imbalance is this far against us")
     ap.add_argument("--scalp-grace", type=float, default=1.5,
                     help="candle/chop exits only after the position is this many seconds old")
