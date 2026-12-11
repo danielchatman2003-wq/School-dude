@@ -864,8 +864,17 @@ class Trader:
                 return f"3c stop: ask {ka:.2f} vs entry {entry:.2f}"
             if grace and self.last_signal.startswith("CHOP"):
                 return "window turned choppy"
-            if now - opened > self.a.scalp_max_hold:
-                return f"held {now - opened:.0f}s - scalps are fast"
+            # ORDER FLOW turned against us: Kalshi's top-of-book queue now leans hard the other
+            # way (the side we need to exit into is thinning / the other side is stacking)
+            if grace:
+                bk = self.book_info(b)
+                bq, aq = bk["bid_sz"], bk["ask_sz"]
+                if bq + aq > 0:
+                    imb = (bq - aq) / (bq + aq)        # +1 all bids, -1 all asks
+                    if imb * dd <= -self.a.scalp_flow_exit:
+                        return f"Kalshi queue turned against us (imbalance {imb:+.2f})"
+            if self.a.scalp_max_hold > 0 and now - opened > self.a.scalp_max_hold:
+                return f"held {now - opened:.0f}s"
             if b.close_ts - now < self.a.taker_before:
                 return "window ending"
             return None
@@ -1437,7 +1446,9 @@ def main():
     ap.add_argument("--scalp-entry-ttl", type=float, default=2.0, help="maker entry rests this long after a signal")
     ap.add_argument("--scalp-rev-k", type=float, default=1.0,
                     help="direction lost if BRTI gives back k x its normal 3 s move from its best since entry")
-    ap.add_argument("--scalp-max-hold", type=float, default=15, help="scalps are fast: after N s close at Kalshi's price")
+    ap.add_argument("--scalp-max-hold", type=float, default=0, help="0 = no time exit (exits are price/flow based)")
+    ap.add_argument("--scalp-flow-exit", type=float, default=0.7,
+                    help="exit when Kalshi's top-of-book queue imbalance is this far against us")
     ap.add_argument("--scalp-grace", type=float, default=1.5,
                     help="candle/chop exits only after the position is this many seconds old")
     ap.add_argument("--scalp-allow-loss", action="store_true",
