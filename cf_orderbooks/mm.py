@@ -567,22 +567,24 @@ class Trader:
         # DIRECTION (user): where price is vs the strike as a whole. Clearly below the
         # strike and not climbing back -> DOWN; clearly above and not falling back -> UP.
         # Near the strike, the trend decides.
-        if abs(dist_now) >= a.scalp_trend and net * (1 if dist_now > 0 else -1) > -a.scalp_trend:
-            d = 1 if dist_now > 0 else -1
-        else:
-            d = 1 if net > 0 else -1
+        # DIRECTION = MOMENTUM (ride it): BRTI's move over the last --mom-secs seconds,
+        # confirmed by the move over twice that. Not the side of the strike.
+        p_m1, p_m2 = self._brti_ago(now, a.mom_secs), self._brti_ago(now, 2 * a.mom_secs)
+        mom1 = (p_now - p_m1) if p_m1 is not None else 0.0
+        mom2 = (p_now - p_m2) if p_m2 is not None else 0.0
+        d = 1 if mom1 > 0 else -1
+        momentum = abs(mom1) >= a.mom_min and mom2 * d > 0
         avg_trend = avg_now - avg_b
         lead = p_now - avg_now
         agree, seen = 0, 0
         for k, dq in self.venue_hist.items():
             if not dq or now - dq[-1][0] > 2:
                 continue
-            lb = max(15.0, min(tw, 110.0, now - dq[0][0] - 0.5))   # whatever history we have
-            old = next((m for t, m in reversed(dq) if now - t >= lb), None)
+            old = next((m for t, m in reversed(dq) if now - t >= a.mom_secs), None)
             if old is None:
                 continue
             seen += 1
-            if (dq[-1][1] - old) * d > -a.scalp_agree_move:     # not moving against us
+            if (dq[-1][1] - old) * d > 0:          # this exchange is moving our way too
                 agree += 1
         base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else sig
         self.last_vol_ratio = sig / base if base else 1.0
@@ -614,15 +616,17 @@ class Trader:
         # flip-flopping while price is still close to the strike. Far from the strike, a
         # sideways wiggle is not chop.
         # crossing the strike once or twice while trending through it is a move, not chop
-        chop_now = (crosses >= a.chop_cross and abs(net) < a.scalp_trend) or crosses >= a.chop_cross + 1 \
-            or (flips >= a.chop_flips and abs(dist_now) < a.scalp_trend and abs(net) < a.scalp_trend)
+        # chop = up/down fighting around the strike with NO momentum; real momentum is never chop
+        chop_now = not momentum and (crosses >= a.chop_cross
+                                     or (flips >= a.chop_flips and abs(dist_now) < a.scalp_trend))
         if chop_now:
             self.last_chop = now
         state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
         chop_recent = now - getattr(self, "last_chop", -1e9) < a.chop_wait
         self.last_signal = (f"{state}  strike crosses {crosses}/{a.chop_window:g}s (chop at {a.chop_cross})"
                             f"  1s flips {flips}/{len(moves)} (chop at {a.chop_flips})  candles: {cdesc}"
-                            f"\n          vs strike {dist_now:+.2f}  trend {net:+.2f}$/{span:.0f}s (need {a.scalp_trend:g})  clean {er:.0%}"
+                            f"\n          MOMENTUM {mom1:+.2f}$/{a.mom_secs:g}s (need {a.mom_min:g}) {mom2:+.2f}$/{2 * a.mom_secs:g}s"
+                            f"  vs strike {dist_now:+.2f}  trend {net:+.2f}$/{span:.0f}s"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
@@ -632,11 +636,8 @@ class Trader:
         if chop_recent:
             self.last_signal = f"CHOP in the last {a.chop_wait:.0f}s - not trading  " + self.last_signal
             return 0
-        clear = abs(dist_now) >= a.scalp_trend or abs(net) >= a.scalp_trend
-        avg_side = (avg_now - (self.offset or 0.0) - b.strike) * d
-        # 60-RTI average must not be moving against the direction (moves TOWARD the strike
-        # count too: the user scalps moves toward or away from the price to beat)
-        if not clear or avg_trend * d < -a.scalp_avg_trend or seen < 10 or agree < a.scalp_agree * seen:
+        # 60-RTI average must not be moving against the momentum
+        if not momentum or avg_trend * d < -a.scalp_avg_trend or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         ok, why = self.context_ok(d, p_now, b)
         # context is shown, not a gate: the user's rule is "direction is clear -> scalp it"
@@ -1425,6 +1426,8 @@ def main():
                     help="completed candles that must show higher highs/lows (or lower) and strong closes")
     ap.add_argument("--scalp-regime", type=float, default=30.0, help="seconds over which direction must build")
     ap.add_argument("--scalp-trend", type=float, default=20.0, help="BRTI must move at least this many $ over it")
+    ap.add_argument("--mom-secs", type=float, default=10.0, help="momentum look-back (s)")
+    ap.add_argument("--mom-min", type=float, default=12.0, help="BRTI must move this many $ in --mom-secs")
     ap.add_argument("--trend-window", type=float, default=180.0,
                     help="direction = trend of BRTI vs the strike over this many seconds of the window")
     ap.add_argument("--chop-window", type=float, default=60.0,
@@ -1446,7 +1449,7 @@ def main():
     ap.add_argument("--scalp-build", type=float, default=10.0, help="seconds for the 60-RTI average trend")
     ap.add_argument("--scalp-avg-trend", type=float, default=2.0,
                     help="the 60-RTI average must have moved this many $ our way over --scalp-build")
-    ap.add_argument("--scalp-agree", type=float, default=0.8, help="share of ALL exchange books agreeing")
+    ap.add_argument("--scalp-agree", type=float, default=0.7, help="share of ALL exchange books agreeing")
     ap.add_argument("--scalp-agree-move", type=float, default=5.0,
                     help="$ each exchange must have moved our way over the regime window")
     ap.add_argument("--scalp-vol-hi", type=float, default=1.2, help="vol x its 15-min median for a 2c target")
