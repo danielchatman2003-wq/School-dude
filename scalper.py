@@ -253,7 +253,10 @@ class KalshiFeed(kx.Feed):
         pass
 
     def taker_flow(self, now, lookback):
-        return sum(q for t, q in self.kflow if t >= now - lookback)
+        """Net Kalshi taker contracts (+ bought YES) as a share of all taker contracts, -1..1."""
+        x = [q for t, q in self.kflow if t >= now - lookback]
+        gross = sum(abs(q) for q in x)
+        return sum(x) / gross if gross else 0.0
 
     async def forever(self):
         while True:
@@ -707,17 +710,37 @@ class Scalper:
             return 0, {}
         info = {"brk": wl[0], "m10": w10[0], "m2": w2[0], "er": er, "ofi10": w10[1], "tk10": w10[2],
                 "kflow10": self.feed.taker_flow(now, 10)}
-        self.sig.update(info)
         d = 1 if wl[0] > 0 else -1
-        ok = (abs(wl[0]) >= a.brk and d * w10[0] >= a.brk / 3 and d * w2[0] >= a.fast_bps
-              and er >= a.er and d * w10[1] >= a.ofi10 and d * w10[2] > 0
-              and d * info["kflow10"] >= -a.kflow_against
-              and not (self.last_dir == -d and now - self.last_dir_t < a.flip_window))
-        return (d if ok else 0), info
+        gates = [("move30", abs(wl[0]) >= a.brk), ("move10", d * w10[0] >= a.brk / 3),
+                 ("move2", d * w2[0] >= a.fast_bps), ("chop", er >= a.er), ("ofi", d * w10[1] >= a.ofi10),
+                 ("cb_takers", d * w10[2] > 0), ("kalshi_flow", d * info["kflow10"] >= -a.kflow_against),
+                 ("flip", not (self.last_dir == -d and now - self.last_dir_t < a.flip_window))]
+        fail = next((n for n, g in gates if not g), None)
+        # trend projection: expect --carry of the last --brk-window move to continue
+        mid = self.coin.mid()
+        info["proj"] = a.carry * mid * wl[0] / 1e4 if mid else 0.0
+        info["fail"] = fail or "-"
+        self.sig.update({k: v for k, v in info.items()})
+        return (0 if fail else d), info
+
+    def fair_trend(self, now, proj):
+        """Fair YES if BTC keeps going by `proj` $ (the breakout's projected continuation).
+        Inside the final minute only the prints still to come feel it."""
+        m, dist = self.feed.market, self.settle_dist(now)
+        if not m or dist is None or not m.get("floor_strike"):
+            return None
+        mean, sd, n = dist
+        mean += proj * (60 - n) / 60
+        K = float(m["floor_strike"])
+        return phi((mean - K) / sd) if sd > 0 else float(mean >= K)
 
     # ------------------------------------------------------------ main loop
     def sig_str(self):
         s = self.sig
+        if "brk" in s:
+            return (f"30s {s['brk']:+.1f}bp 10s {s['m10']:+.1f} 2s {s['m2']:+.1f} eff {s['er']:.2f} "
+                    f"ofi10 {s['ofi10']:+.2f} kflow {s['kflow10']:+.2f} | fair {s.get('fair', 0):.3f} "
+                    f"trend {s.get('fair_trend', 0):.3f} | blocked by {s.get('fail', '-')}")
         return (f"mom {s.get('mom', 0):+.1f}bp ofi {s.get('ofi', 0):+.2f} taker {s.get('taker', 0):+.2f} "
                 f"fair {s.get('fair', 0):.4f}")
 
@@ -734,6 +757,10 @@ class Scalper:
         yb, ybq, ya, yaq = feed.book.top()
         if w:
             self.sig = {"mom": w[0], "ofi": w[1], "taker": w[2], "fair": fair or 0}
+        bk = self.breakout(now) if a.mode == "breakout" and w else (0, {})
+        if bk[1]:
+            ft = self.fair_trend(now, bk[1]["proj"])
+            self.sig["fair_trend"] = ft if ft is not None else 0
         if now - self.last_status >= a.status:
             self.last_status = now
             self.status(now, fair, yb, ya)
@@ -831,7 +858,7 @@ class Scalper:
         if T < a.no_entry_last or T > 900 - a.no_entry_first or ya - yb > a.max_spread:
             return
         if a.mode == "breakout":
-            d, info = self.breakout(now)
+            d, info = bk
         else:
             d = 1 if (mom >= a.mom and ofi >= a.ofi) else -1 if (mom <= -a.mom and ofi <= -a.ofi) else 0
             info = {}
@@ -841,18 +868,19 @@ class Scalper:
             px, depth = (ya, yaq) if d > 0 else (yb, ybq)
             if not a.pmin <= px <= a.pmax:
                 return
-            edge = d * (fair - px) - taker_fee(px, a.size) / a.size
+            f_used = self.sig.get("fair_trend", fair) if a.mode == "breakout" else fair
+            edge = d * (f_used - px) - taker_fee(px, a.size) / a.size
             count = int(min(a.size, depth or 0)) if a.mode == "fast" else a.size
             if edge >= a.edge and count >= 1:
                 if a.mode == "breakout":
                     # limit at the worst price that still leaves --edge after the fee: the IOC
                     # takes every level up to there in one shot
-                    worst = fair - d * (a.edge + taker_fee(px, a.size) / a.size)
+                    worst = f_used - d * (a.edge + taker_fee(px, a.size) / a.size)
                     lim = self.grid().snap(worst, d < 0)
                     lim = max(lim, px) if d > 0 else min(lim, px)
                 else:
                     lim = self.grid().move(px, d * a.slip)
-                why = " ".join(f"{k} {v:+.2f}" for k, v in info.items())
+                why = " ".join(f"{k} {v:+.2f}" for k, v in info.items() if isinstance(v, (int, float)))
                 print(f"{ts()} SIGNAL {'YES' if d > 0 else 'NO'} taker, edge {edge:+.4f} | {why}")
                 self.write({"src": "signal", "dir": d, "edge": edge, "price": px, "fair": fair, **info})
                 self.last_dir, self.last_dir_t = d, now
@@ -984,8 +1012,11 @@ if __name__ == "__main__":
     g.add_argument("--fast-bps", type=float, default=1.5, help="breakout: the last --lookback s must still move this way, bps")
     g.add_argument("--er", type=float, default=0.5, help="breakout: min efficiency (net/path) of the move, 0..1")
     g.add_argument("--ofi10", type=float, default=1.0, help="breakout: min Coinbase OFI over 10 s with the move, BTC")
-    g.add_argument("--kflow-against", type=float, default=200, help="breakout: max Kalshi taker contracts against us over 10 s")
+    g.add_argument("--kflow-against", type=float, default=0.2,
+                   help="breakout: max net Kalshi taker flow against us over 10 s, as a share of volume (0..1)")
     g.add_argument("--flip-window", type=float, default=60, help="breakout: no entry against the last signal within N s")
+    g.add_argument("--carry", type=float, default=0.5,
+                   help="breakout: fraction of the last --brk-window move expected to continue (trend drift)")
     g.add_argument("--lookback", type=float, default=2.0, help="momentum window, s")
     g.add_argument("--mom", type=float, default=3.0, help="min Coinbase move over the window, bps")
     g.add_argument("--ofi", type=float, default=0.5, help="min Coinbase OFI over the window, BTC")
