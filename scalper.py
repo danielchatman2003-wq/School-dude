@@ -174,6 +174,9 @@ class KalshiFeed(kx.Feed):
         if before and after != before and self.on_roll:
             self.on_roll(before, after)
 
+    def report(self):
+        pass
+
     async def forever(self):
         while True:
             try:
@@ -379,6 +382,8 @@ class Scalper:
         self.next_poll = 0.0
         self.halted = None
         self.basis = None        # BRTI - Coinbase mid, EMA
+        self.ivol = None         # $ vol per sqrt(s) implied by Kalshi's mid, EMA
+        self.ivol_since = None
         self.last_status = 0.0
         self.sig = {}
         feed.on_roll = self.on_roll
@@ -392,14 +397,38 @@ class Scalper:
         K = float(m["floor_strike"])
         S = mid + self.basis
         T = kx.iso(m["close_time"]) - now
-        sig = max(self.coin.vol() or 0, self.a.min_vol)
         if T <= 0:
             return None
-        if T > 60:   # settlement = average of the last 60 one-second BRTI prints
-            var = sig ** 2 * ((T - 60) + 60 / 3)
-        else:
-            var = sig ** 2 * T ** 3 / 3 / 3600
+        sig = self.ivol or max(self.coin.vol() or 0, self.a.min_vol)
+        var = sig ** 2 * self.eff_t(T)
         return phi((S - K) / math.sqrt(var)) if var > 0 else float(S >= K)
+
+    @staticmethod
+    def eff_t(T):
+        """Variance time (s) of the settlement value: the average of the last 60 BRTI prints."""
+        return (T - 60) + 60 / 3 if T > 60 else T ** 3 / 3 / 3600
+
+    def update_ivol(self, now):
+        """Vol implied by Kalshi's own YES mid, smoothed (~--ivol-tau s) so that a fresh
+        Coinbase move shows up as edge instead of being absorbed into the vol."""
+        m, mid = self.feed.market, self.coin.mid()
+        yb, _, ya, _ = self.feed.book.top()
+        if not m or mid is None or self.basis is None or yb is None or ya is None or not m.get("floor_strike"):
+            return
+        p = (yb + ya) / 2
+        T = kx.iso(m["close_time"]) - now
+        if not 0.03 < p < 0.97 or abs(p - 0.5) < 0.04 or T < 60 or ya - yb > 0.03:
+            return               # near 0, 1 or 0.5 the price says little about vol
+        z = statistics.NormalDist().inv_cdf(p)
+        S, K = mid + self.basis, float(m["floor_strike"])
+        if (S - K) * z <= 0:
+            return               # market and model disagree on the side of the strike
+        sig = (S - K) / z / math.sqrt(self.eff_t(T))
+        sig = min(max(sig, self.a.min_vol), 200.0)
+        k = 1 - math.exp(-self.a.tick / self.a.ivol_tau)
+        if self.ivol is None:
+            self.ivol_since = now
+        self.ivol = sig if self.ivol is None else self.ivol + k * (sig - self.ivol)
 
     def update_basis(self):
         b, mid = self.feed.brti5, self.coin.mid()
@@ -500,6 +529,7 @@ class Scalper:
     async def step(self, now):
         a, feed = self.a, self.feed
         self.update_basis()
+        self.update_ivol(now)
         if os.path.exists(a.kill_file) and not self.halted:
             self.halted = f"kill file {a.kill_file} present"
             print("HALTED:", self.halted)
@@ -585,6 +615,8 @@ class Scalper:
         stale = now - self.coin.last > a.stale or now - feed.last > a.stale
         if self.halted or stale or now < self.cooldown_until or not self.can_send(now):
             return
+        if self.ivol_since is None or now - self.ivol_since < a.ivol_warmup:
+            return               # fair value not calibrated to Kalshi yet
         if T < a.no_entry_last or T > 900 - a.no_entry_first or ya - yb > a.max_spread:
             return
         d = 1 if (mom >= a.mom and ofi >= a.ofi) else -1 if (mom <= -a.mom and ofi <= -a.ofi) else 0
@@ -624,10 +656,10 @@ class Scalper:
         f = lambda v, s: format(v, s) if v is not None else "-"  # noqa: E731
         print(f"{ts()} {m['ticker'] if m else '-'} {T:4.0f}s | CB {f(self.coin.mid(), ',.2f')} "
               f"BRTI {f(self.feed.brti5, ',.2f')} K {m.get('floor_strike') if m else '-'} | YES {f(yb, '.4f')}/"
-              f"{f(ya, '.4f')} fair {f(fair, '.4f')} | {self.sig_str()} | {pos}{rest} | "
+              f"{f(ya, '.4f')} fair {f(fair, '.4f')} ivol {f(self.ivol, '.1f')} | {self.sig_str()} | {pos}{rest} | "
               f"pnl ${self.pnl:+.2f} ({len(self.trades)}){' HALTED: ' + self.halted if self.halted else ''}")
         self.write({"src": "status", "market": m["ticker"] if m else None, "T": T, "cb_mid": self.coin.mid(),
-                    "brti": self.feed.brti5, "basis": self.basis, "yes_bid": yb, "yes_ask": ya, "fair": fair,
+                    "brti": self.feed.brti5, "basis": self.basis, "yes_bid": yb, "yes_ask": ya, "fair": fair, "ivol": self.ivol,
                     **self.sig, "pos": self.pos, "pnl": self.pnl})
 
     async def loop(self, end):
@@ -704,6 +736,8 @@ if __name__ == "__main__":
     g.add_argument("--ofi", type=float, default=0.5, help="min Coinbase OFI over the window, BTC")
     g.add_argument("--edge", type=float, default=0.02, help="min fair-vs-price edge after costs, YES $")
     g.add_argument("--min-vol", type=float, default=2.0, help="floor on $ vol per sqrt(s)")
+    g.add_argument("--ivol-tau", type=float, default=60, help="smoothing of Kalshi-implied vol, s")
+    g.add_argument("--ivol-warmup", type=float, default=30, help="no entries until implied vol has run N s")
     g = ap.add_argument_group("orders")
     g.add_argument("--entry", choices=["taker", "maker"], default="taker")
     g.add_argument("--exit", choices=["maker", "taker"], default="maker")
