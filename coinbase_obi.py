@@ -163,7 +163,7 @@ async def main(a):
         books = {p: Book(a.levels) for p in a.products}
         try:
             await run(a, books, log)
-        except (websockets.ConnectionClosed, OSError, ConnectionError) as e:
+        except (websockets.exceptions.WebSocketException, OSError, ConnectionError) as e:
             print("reconnecting after", repr(e))
             await asyncio.sleep(1)
 

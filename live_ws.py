@@ -160,7 +160,7 @@ async def main(a):
     while time.time() < st["end"]:
         try:
             await run(a, key_id, key, log, st)
-        except (websockets.ConnectionClosed, OSError) as e:
+        except (websockets.exceptions.WebSocketException, OSError) as e:
             print("reconnecting after", repr(e))
             st["ticker"] = None
             await asyncio.sleep(1)
