@@ -70,7 +70,7 @@ class Momo:
         self.hist = deque(maxlen=int(400 / a.tick))      # (t, {venue: mid})
         self.cons = deque(maxlen=int(400 / a.tick))      # (t, consensus price index)
         self.k = None
-        self.log = open(a.log, "a") if a.log else None
+        self.log = open(a.log, "a", buffering=1) if a.log else None
         self.v = [
             Variant("A take ", "taker", tp=0.02, stop=0.03),
             Variant("B ride ", "taker", tp=None, stop=0.05, trail=0.04, ride=True),
