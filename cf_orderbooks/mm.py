@@ -577,7 +577,8 @@ class Trader:
         for k, dq in self.venue_hist.items():
             if not dq or now - dq[-1][0] > 2:
                 continue
-            old = next((m for t, m in reversed(dq) if now - t >= min(tw, 110)), None)
+            lb = max(15.0, min(tw, 110.0, now - dq[0][0] - 0.5))   # whatever history we have
+            old = next((m for t, m in reversed(dq) if now - t >= lb), None)
             if old is None:
                 continue
             seen += 1
