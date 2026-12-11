@@ -691,8 +691,8 @@ class Trader:
                 return False, "15m rejection at support"
         # 2. 5m / 1m must not be AGAINST the direction (a range is fine: the direction
         #    itself comes from BRTI vs the strike over the window)
-        if m5["trend"] == -d:
-            return False, f"5m is {m5['label']} (against us)"
+        # (the 5m structure lags a move away from the strike by minutes, so it no longer
+        #  blocks: direction comes from BRTI vs the strike; 5m is shown for context only)
         if m1["dir"] == -d:
             return False, "1m candle against us"
         # 3. 1m: no long opposing wick (rejection)
