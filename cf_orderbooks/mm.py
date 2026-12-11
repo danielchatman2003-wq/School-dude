@@ -596,8 +596,9 @@ class Trader:
         #  (2) or it flips every second: up one second, down the next
         #      (>= --chop-flips direction flips among the last 10 one-second moves)
         # A clean move up or down, even a big one, is NOT chop.
+        w_open = b.close_ts - 900                 # only this window (its own strike)
         rel = [p - (self.offset or 0.0) - b.strike
-               for t, p in self.brti_hist if now - t <= a.chop_window][::20]   # 1 s samples
+               for t, p in self.brti_hist if now - t <= a.chop_window and t >= w_open][::20]   # 1 s samples
         crosses, side = 0, 0
         for x in rel:
             s_ = 1 if x > a.chop_band else (-1 if x < -a.chop_band else 0)
@@ -612,8 +613,9 @@ class Trader:
         # chop = up/down fighting AROUND THE STRIKE: strike crossings, or second-by-second
         # flip-flopping while price is still close to the strike. Far from the strike, a
         # sideways wiggle is not chop.
-        chop_now = crosses >= a.chop_cross or (flips >= a.chop_flips and abs(dist_now) < a.scalp_trend
-                                                and abs(net) < a.scalp_trend)
+        # crossing the strike once or twice while trending through it is a move, not chop
+        chop_now = (crosses >= a.chop_cross and abs(net) < a.scalp_trend) or crosses >= a.chop_cross + 1 \
+            or (flips >= a.chop_flips and abs(dist_now) < a.scalp_trend and abs(net) < a.scalp_trend)
         if chop_now:
             self.last_chop = now
         state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
