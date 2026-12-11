@@ -31,10 +31,15 @@ LIVE sends real orders (POST/DELETE /portfolio/events/orders) and needs --live A
 """
 import argparse
 import asyncio
+import http.client
 import json
 import math
 import os
+import signal
+import socket
+import ssl
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -106,6 +111,7 @@ class Coinbase:
         self.taker = 0.0
         self.sec = deque(maxlen=600)    # (second, mid) for realized vol
         self.last = 0.0
+        self.wake = None                # asyncio.Event set on every book change
 
     def mid(self):
         b, a = self.book.bids, self.book.asks
@@ -167,6 +173,8 @@ class Coinbase:
                             continue
                         self.last = now
                         self.hist.append((now, mid, self.book.ofi, self.taker))
+                        if self.wake:
+                            self.wake.set()
                         while self.hist and self.hist[0][0] < now - 30:
                             self.hist.popleft()
                         sec = int(now)
@@ -188,6 +196,7 @@ class KalshiFeed(kx.Feed):
         self.on_roll = None
         self.on_trade = None
         self.final15 = None       # running average of the settlement window (final minute only)
+        self.wake = None
 
     async def handle(self, ws, m, raw, now):
         before = self.market["ticker"] if self.market else None
@@ -195,6 +204,8 @@ class KalshiFeed(kx.Feed):
         t = m.get("type")
         if t in ("orderbook_snapshot", "orderbook_delta"):
             self.last = now
+            if self.wake:
+                self.wake.set()
         elif t == "trade" and self.on_trade:
             self.on_trade(m.get("msg", {}))
         elif t == "cfbenchmarks_value" and m.get("msg", {}).get("index_id") == "BRTI":
@@ -334,19 +345,51 @@ class LiveExec:
 
     def __init__(self, key_id, key):
         self.key_id, self.key = key_id, key
+        self.conn = None                  # one kept-alive HTTPS connection: no TLS handshake per order
+        self.lock = threading.Lock()
+
+    def _connect(self):
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE"))
+        if proxy:
+            u = urllib.parse.urlparse(proxy)
+            c = http.client.HTTPSConnection(u.hostname, u.port or 80, timeout=5, context=ctx)
+            c.set_tunnel(kx.HOST, 443)
+        else:
+            c = http.client.HTTPSConnection(kx.HOST, 443, timeout=5, context=ctx)
+        c.connect()
+        c.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return c
+
+    def warm(self):
+        """Open the connection before trading starts."""
+        return self._request("GET", "/portfolio/balance")
 
     def _request(self, method, path, body=None, query=None):
         full = self.BASE + path
-        h = kx.auth_headers(self.key_id, self.key, method, full)   # signature excludes the query
-        h["Content-Type"] = "application/json"
-        url = f"https://{kx.HOST}{full}" + ("?" + urllib.parse.urlencode(query) if query else "")
-        req = urllib.request.Request(url, method=method, headers=h,
-                                     data=json.dumps(body).encode() if body is not None else None)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as r:
-                return r.status, json.loads(r.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            return e.code, {"error": e.read().decode()[:500]}
+        target = full + ("?" + urllib.parse.urlencode(query) if query else "")
+        data = json.dumps(body).encode() if body is not None else None
+        with self.lock:
+            for attempt in (0, 1):
+                try:
+                    if self.conn is None:
+                        self.conn = self._connect()
+                    h = kx.auth_headers(self.key_id, self.key, method, full)   # signature excludes the query
+                    h["Content-Type"] = "application/json"
+                    self.conn.request(method, target, body=data, headers=h)
+                    r = self.conn.getresponse()
+                    raw = r.read()
+                    if r.status >= 400:
+                        return r.status, {"error": raw.decode(errors="replace")[:500]}
+                    return r.status, json.loads(raw or b"{}")
+                except (http.client.HTTPException, OSError):
+                    # a kept-alive connection the server closed: reconnect once. A repeated
+                    # create carries the same client_order_id, so it cannot double-fill.
+                    if self.conn:
+                        self.conn.close()
+                    self.conn = None
+                    if attempt:
+                        raise
 
     def balance(self):
         return self._request("GET", "/portfolio/balance")
@@ -427,6 +470,8 @@ class Scalper:
         self.basis = None        # BRTI - Coinbase mid, EMA
         self.ivol = None         # $ vol per sqrt(s) implied by Kalshi's mid, EMA
         self.ivol_since = None
+        self.stop_since = self.flip_since = None
+        self.stop_requested = False
         self.last_status = 0.0
         self.sig = {}
         feed.on_roll = self.on_roll
@@ -648,13 +693,20 @@ class Scalper:
             d = 1 if self.pos > 0 else -1
             px = yb if d > 0 else ya                    # where a taker exit fills now
             move = d * (px - self.entry)
+            mid_move = d * ((yb + ya) / 2 - self.entry)   # stops use the mid: one-tick spread blips don't count
             held = now - self.entry_t
+            stop_now = mid_move <= -a.stop
+            flip_now = held >= a.min_hold and d * mom <= -a.mom * a.reverse
+            self.stop_since = (self.stop_since or now) if stop_now else None
+            self.flip_since = (self.flip_since or now) if flip_now else None
             reason = None
             if T < a.flatten:
                 reason = "flatten before close"
-            elif move <= -a.stop:
+            elif mid_move <= -a.hard_stop:
+                reason = "hard stop"
+            elif stop_now and now - self.stop_since >= a.confirm:
                 reason = "stop"
-            elif d * mom <= -a.mom * a.reverse:
+            elif flip_now and now - self.flip_since >= a.confirm:
                 reason = "momentum flipped"
             elif held >= a.max_hold:
                 reason = "time"
@@ -738,8 +790,15 @@ class Scalper:
                     **self.sig, "pos": self.pos, "pnl": self.pnl})
 
     async def loop(self, end):
-        while time.time() < end:
-            await asyncio.sleep(self.a.tick)
+        """Runs the strategy on every Coinbase or Kalshi book change (and at least every --tick s)."""
+        wake = asyncio.Event()
+        self.coin.wake = self.feed.wake = wake
+        while time.time() < end and not self.stop_requested:
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=self.a.tick)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
             try:
                 await self.step(time.time())
             except Exception as e:  # noqa: BLE001  keep running; log it
@@ -789,7 +848,17 @@ async def main(a):
     print(f"{'LIVE' if a.live else 'PAPER'} scalper | entry {a.entry}, exit {a.exit} | size {a.size}, "
           f"max loss ${a.max_loss} | edge {a.edge}, momentum {a.mom}bp/{a.lookback}s, OFI {a.ofi} BTC | "
           f"create a file named '{a.kill_file}' to stop entries")
+    if a.live:
+        st, _ = await asyncio.to_thread(ex.warm)
+        print("order connection open:", st)
     end = time.time() + a.seconds if a.seconds else float("inf")
+
+    def request_stop():
+        print("stop requested: cancelling resting orders and closing any position")
+        bot.stop_requested = True
+    loop = asyncio.get_running_loop()
+    for sg in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sg, request_stop)
     tasks = [asyncio.create_task(coin.run()), asyncio.create_task(feed.forever())]
     try:
         await asyncio.sleep(a.warmup)
@@ -814,7 +883,7 @@ if __name__ == "__main__":
     g.add_argument("--ivol-tau", type=float, default=60, help="smoothing of Kalshi-implied vol, s")
     g.add_argument("--ivol-warmup", type=float, default=30, help="no entries until implied vol has run N s")
     g = ap.add_argument_group("orders")
-    g.add_argument("--entry", choices=["taker", "maker"], default="taker")
+    g.add_argument("--entry", choices=["taker", "maker"], default="maker")
     g.add_argument("--exit", choices=["maker", "taker"], default="maker")
     g.add_argument("--improve", type=int, default=1, help="maker entry: ticks inside the touch when room")
     g.add_argument("--maker-wait", type=float, default=2.0, help="maker entry: cancel after N s unfilled")
@@ -822,7 +891,10 @@ if __name__ == "__main__":
     g.add_argument("--exit-slip", type=int, default=3, help="taker exit limit = touch -/+ N ticks")
     g = ap.add_argument_group("exits")
     g.add_argument("--target", type=float, default=0.04, help="take profit, YES $")
-    g.add_argument("--stop", type=float, default=0.03, help="stop loss, YES $")
+    g.add_argument("--stop", type=float, default=0.03, help="stop loss on the YES mid, $ (held --confirm s)")
+    g.add_argument("--hard-stop", type=float, default=0.06, help="immediate stop on the YES mid, $")
+    g.add_argument("--confirm", type=float, default=0.5, help="s a stop / momentum flip must persist")
+    g.add_argument("--min-hold", type=float, default=3.0, help="no momentum-flip exit before N s")
     g.add_argument("--exit-edge", type=float, default=0.0, help="taker exit: when fair - price <= this")
     g.add_argument("--reverse", type=float, default=1.0, help="exit when momentum reverses by this x --mom")
     g.add_argument("--max-hold", type=float, default=30, help="s")
