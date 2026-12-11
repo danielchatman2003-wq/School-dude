@@ -519,6 +519,7 @@ class Scalper:
         self.ivol = None         # $ vol per sqrt(s) implied by Kalshi's mid, EMA
         self.ivol_since = None
         self.stop_since = self.flip_since = None
+        self.entry_fair = None
         self.best = None          # best mid since entry, in the trade's direction (trailing stop)
         self.last_dir, self.last_dir_t = 0, 0.0
         self.stop_requested = False
@@ -651,6 +652,7 @@ class Scalper:
         if self.pos == 0:
             self.entry_t = time.time()
             self.ticker = self.feed.market["ticker"]
+            self.entry_fair = self.sig.get("fair")     # Coinbase fair value when we got in
         self.cash -= qty * price
         self.fees_open += fee
         self.fees += fee
@@ -876,7 +878,8 @@ class Scalper:
                 # Kalshi reprices slowly: judge the trade on Coinbase, not on Kalshi's wiggles.
                 # Stop only when Coinbase-based fair value says the trade is wrong; exit on a
                 # reversal only once the whole 30 s break has turned.
-                stop_now = d * (fair - self.entry) <= -a.fair_stop
+                ref = self.entry_fair if self.entry_fair is not None else self.entry
+                stop_now = d * (fair - ref) <= -a.fair_stop   # Coinbase moved against us since entry
                 w30 = self.coin.window(now, a.brk_window)
                 w10 = self.coin.window(now, 10)
                 flip_now = (held >= a.min_hold and w30 is not None and w10 is not None
@@ -898,7 +901,7 @@ class Scalper:
             elif mid_move <= -a.hard_stop:
                 reason = "hard stop"
             elif stop_now and now - self.stop_since >= a.confirm:
-                reason = "trailing stop" if a.mode == "breakout" else "stop"
+                reason = "coinbase stop" if a.mode == "breakout" else "stop"
             elif flip_now and now - self.flip_since >= a.confirm:
                 reason = "trend reversed" if a.mode == "breakout" else "momentum flipped"
             elif held >= a.max_hold + (a.be_wait if a.mode == "scalp" else 0):
