@@ -923,7 +923,7 @@ class Scalper:
                 if a.mode == "scalp" and held >= a.max_hold:
                     tgt = 0.0                         # out of time: offer it back at entry, still as maker
                 want = self.grid().snap(self.entry + d * tgt, d > 0)   # ask rounds up, bid down
-                if a.mode == "breakout":
+                if a.mode == "breakout" and not a.tp_fixed:
                     # wait for Kalshi to reprice to us: rest the take-profit at the trend fair value
                     # (where Coinbase says Kalshi is going), never closer than --target
                     ft = self.sig.get("fair_trend") or fair
@@ -1154,6 +1154,7 @@ if __name__ == "__main__":
     g.add_argument("--trail", type=float, default=0.03, help="breakout: exit when the YES mid gives back this much from its best, $")
     g.add_argument("--trail-lock", type=float, default=1.0, help="breakout: trailing stop applies while profit <= this, $ (1 = always)")
     g.add_argument("--fair-stop", type=float, default=0.03, help="breakout: stop when Coinbase fair value is this far against entry, $")
+    g.add_argument("--tp-fixed", action="store_true", help="breakout: take profit exactly --target from entry")
     g.add_argument("--tp-every", type=float, default=1.0, help="breakout: move the take-profit to the trend fair at most every N s")
     g.add_argument("--rev-bps", type=float, default=4.0, help="breakout: exit when Coinbase moves this much against us over 10 s")
     g.add_argument("--exit-edge", type=float, default=0.0, help="taker exit: when fair - price <= this")
