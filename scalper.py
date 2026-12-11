@@ -210,6 +210,7 @@ class KalshiFeed(kx.Feed):
         self.on_trade = None
         self.final15 = None       # running average of the settlement window (final minute only)
         self.kflow = deque()      # (t, signed taker contracts: + bought YES) in the current market
+        self.kmids = deque()      # (t, YES mid) in the current market
         self.wake = None
 
     async def handle(self, ws, m, raw, now):
@@ -218,6 +219,15 @@ class KalshiFeed(kx.Feed):
         t = m.get("type")
         if t in ("orderbook_snapshot", "orderbook_delta"):
             self.last = now
+            yb, _, ya, _ = self.book.top()
+            if yb is not None and ya is not None:
+                if before != (self.market["ticker"] if self.market else None):
+                    self.kmids.clear()
+                mid = (yb + ya) / 2
+                if not self.kmids or self.kmids[-1][1] != mid:
+                    self.kmids.append((now, mid))
+                while self.kmids and self.kmids[0][0] < now - 60:
+                    self.kmids.popleft()
             if self.wake:
                 self.wake.set()
         elif t == "trade":
@@ -257,6 +267,17 @@ class KalshiFeed(kx.Feed):
         x = [q for t, q in self.kflow if t >= now - lookback]
         gross = sum(abs(q) for q in x)
         return sum(x) / gross if gross else 0.0
+
+    def kmove(self, now, lookback):
+        """Change in the Kalshi YES mid over the last `lookback` s (None until there is history)."""
+        if not self.kmids or now - self.kmids[0][0] < lookback * 0.8:
+            return None
+        ref = self.kmids[0][1]
+        for t, mid in self.kmids:
+            if t > now - lookback:
+                break
+            ref = mid
+        return self.kmids[-1][1] - ref
 
     async def forever(self):
         while True:
@@ -723,6 +744,22 @@ class Scalper:
         self.sig.update({k: v for k, v in info.items()})
         return (0 if fail else d), info
 
+    def scalp_dir(self, now):
+        """+1 / -1 when Kalshi's own YES price is running: mid moved >= --k-move over --k-window s,
+        Kalshi takers lean the same way, and Coinbase over 10 s is not against it."""
+        a = self.a
+        km = self.feed.kmove(now, a.k_window)
+        kf = self.feed.taker_flow(now, a.k_window)
+        w10 = self.coin.window(now, 10)
+        cb = w10[0] if w10 else 0.0
+        self.sig.update({"kmove": km if km is not None else 0, "kflow5": kf, "cb10": cb})
+        if km is None:
+            return 0
+        d = 1 if km >= a.k_move - 1e-9 else -1 if km <= -a.k_move + 1e-9 else 0
+        if d and d * kf >= a.k_flow and d * cb >= -a.cb_against:
+            return d
+        return 0
+
     def fair_trend(self, now, proj):
         """Fair YES if BTC keeps going by `proj` $ (the breakout's projected continuation).
         Inside the final minute only the prints still to come feel it."""
@@ -736,6 +773,13 @@ class Scalper:
 
     # ------------------------------------------------------------ main loop
     def sig_str(self):
+        if self.a.mode == "scalp":
+            s = self.sig
+            return (f"kmove {s.get('kmove', 0):+.3f} kflow {s.get('kflow5', 0):+.2f} cb10 {s.get('cb10', 0):+.1f}bp "
+                    f"| CB mom {s.get('mom', 0):+.1f}bp")
+        return self._sig_str()
+
+    def _sig_str(self):
         s = self.sig
         if "brk" in s:
             return (f"30s {s['brk']:+.1f}bp 10s {s['m10']:+.1f} 2s {s['m2']:+.1f} eff {s['er']:.2f} "
@@ -758,6 +802,7 @@ class Scalper:
         if w:
             self.sig = {"mom": w[0], "ofi": w[1], "taker": w[2], "fair": fair or 0}
         bk = self.breakout(now) if a.mode == "breakout" and w else (0, {})
+        sd_ = self.scalp_dir(now) if a.mode == "scalp" else 0
         if bk[1]:
             ft = self.fair_trend(now, bk[1]["proj"])
             self.sig["fair_trend"] = ft if ft is not None else 0
@@ -780,6 +825,31 @@ class Scalper:
                 self.exit_order = None
 
         # ---------------- maker entry in progress
+        if self.entry_order and a.mode == "scalp":
+            o = self.entry_order
+            d = 1 if o.side == "bid" else -1
+            touch = yb if d > 0 else ya
+            if o.filled >= o.count or o.done:
+                self.entry_order = None            # filled: exits take over next pass
+                if o.filled < o.count:
+                    self.sync_order(o)
+                return
+            gone = sd_ != d
+            self.flip_since = (self.flip_since or now) if gone else None
+            if (gone and now - self.flip_since >= a.confirm) or T < a.no_entry_last or self.halted \
+                    or now - o.t > a.maker_wait:
+                await self.cancel(o)
+                self.entry_order = None
+                self.flip_since = None
+                return
+            # re-peg to the touch when it runs away from us (throttled)
+            if d * (touch - o.price) > 1e-9 and now - o.t >= a.repeg and not o.filled and self.can_send(now):
+                await self.cancel(o)
+                self.entry_order = None
+                if not self.pos and a.pmin <= touch <= a.pmax:
+                    self.entry_order = await self.post(o.side, touch, a.size, "entry")
+            return
+
         if self.entry_order:
             o = self.entry_order
             d = 1 if o.side == "bid" else -1
@@ -803,10 +873,18 @@ class Scalper:
             ymid = (yb + ya) / 2
             self.best = ymid if self.best is None else (max(self.best, ymid) if d > 0 else min(self.best, ymid))
             if a.mode == "breakout":
-                # give the move room: trail from the best price; exit on a real 10 s reversal
-                stop_now = d * (self.best - ymid) >= a.trail and mid_move <= a.trail_lock
+                # Kalshi reprices slowly: judge the trade on Coinbase, not on Kalshi's wiggles.
+                # Stop only when Coinbase-based fair value says the trade is wrong; exit on a
+                # reversal only once the whole 30 s break has turned.
+                stop_now = d * (fair - self.entry) <= -a.fair_stop
+                w30 = self.coin.window(now, a.brk_window)
                 w10 = self.coin.window(now, 10)
-                flip_now = held >= a.min_hold and w10 is not None and d * w10[0] <= -a.rev_bps
+                flip_now = (held >= a.min_hold and w30 is not None and w10 is not None
+                            and d * w30[0] <= 0 and d * w10[0] <= -a.rev_bps)
+            elif a.mode == "scalp":
+                stop_now = mid_move <= -a.stop
+                km = self.feed.kmove(now, a.k_window)
+                flip_now = held >= a.min_hold and km is not None and d * km <= -a.k_move
             else:
                 stop_now = mid_move <= -a.stop
                 flip_now = held >= a.min_hold and d * mom <= -a.mom * a.reverse
@@ -823,7 +901,7 @@ class Scalper:
                 reason = "trailing stop" if a.mode == "breakout" else "stop"
             elif flip_now and now - self.flip_since >= a.confirm:
                 reason = "trend reversed" if a.mode == "breakout" else "momentum flipped"
-            elif held >= a.max_hold:
+            elif held >= a.max_hold + (a.be_wait if a.mode == "scalp" else 0):
                 reason = "time"
             elif self.halted:
                 reason = "halted"
@@ -838,7 +916,21 @@ class Scalper:
                     await self.ioc("ask" if d > 0 else "bid", lim, abs(self.pos), True, reason)
                 return
             if a.exit == "maker":
-                want = self.grid().snap(self.entry + d * a.target, d > 0)   # ask rounds up, bid down
+                tgt = a.target
+                if a.mode == "scalp" and held >= a.max_hold:
+                    tgt = 0.0                         # out of time: offer it back at entry, still as maker
+                want = self.grid().snap(self.entry + d * tgt, d > 0)   # ask rounds up, bid down
+                if a.mode == "breakout":
+                    # wait for Kalshi to reprice to us: rest the take-profit at the trend fair value
+                    # (where Coinbase says Kalshi is going), never closer than --target
+                    ft = self.sig.get("fair_trend") or fair
+                    goal = max(self.entry + a.target, ft) if d > 0 else min(self.entry - a.target, ft)
+                    goal = self.grid().snap(goal, d > 0)
+                    o = self.exit_order
+                    if o is None or (abs(goal - o.price) >= 0.02 - 1e-9 and now - o.t >= a.tp_every):
+                        want = goal
+                    else:
+                        want = o.price
                 o = self.exit_order
                 if o and (o.count - o.filled != abs(self.pos) or abs(o.price - want) > 1e-9):
                     await self.cancel(o)            # size or price changed: re-place
@@ -852,6 +944,19 @@ class Scalper:
         # ---------------- flat: entries
         stale = now - self.coin.last > a.stale or now - feed.last > a.stale
         if self.halted or stale or now < self.cooldown_until or not self.can_send(now):
+            return
+        if a.mode == "scalp":
+            if T < a.no_entry_last or T > 900 - a.no_entry_first or ya - yb > a.max_spread or not sd_:
+                return
+            px = yb if sd_ > 0 else ya            # join the touch behind the move: fills on the pullback
+            if not a.pmin <= px <= a.pmax:
+                return
+            print(f"{ts()} SIGNAL {'YES' if sd_ > 0 else 'NO'} maker @ {px:.4f} | {self.sig_str()}")
+            self.write({"src": "signal", "dir": sd_, "price": px, **self.sig})
+            self.entry_order = await self.post("bid" if sd_ > 0 else "ask", px, a.size, "entry")
+            self.flip_since = None
+            if not self.entry_order:
+                self.cooldown_until = now + a.cooldown
             return
         if self.ivol_since is None or now - self.ivol_since < a.ivol_warmup:
             return               # fair value not calibrated to Kalshi yet
@@ -1005,7 +1110,7 @@ async def main(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_argument_group("signal")
-    g.add_argument("--mode", choices=["breakout", "fast"], default="breakout",
+    g.add_argument("--mode", choices=["breakout", "fast", "scalp"], default="breakout",
                    help="breakout: only clean directional breaks (default); fast: the original 2 s trigger")
     g.add_argument("--brk", type=float, default=8.0, help="breakout: min Coinbase move over --brk-window, bps")
     g.add_argument("--brk-window", type=float, default=30.0, help="breakout: s")
@@ -1029,16 +1134,24 @@ if __name__ == "__main__":
     g.add_argument("--exit", choices=["maker", "taker"], default="maker")
     g.add_argument("--improve", type=int, default=1, help="maker entry: ticks inside the touch when room")
     g.add_argument("--maker-wait", type=float, default=2.0, help="maker entry: cancel after N s unfilled")
+    g.add_argument("--k-window", type=float, default=5.0, help="scalp: Kalshi momentum window, s")
+    g.add_argument("--k-move", type=float, default=0.02, help="scalp: min Kalshi YES mid move over the window, $")
+    g.add_argument("--k-flow", type=float, default=0.2, help="scalp: min Kalshi taker share leaning with the move")
+    g.add_argument("--cb-against", type=float, default=2.0, help="scalp: skip if Coinbase 10 s move is this many bps against")
+    g.add_argument("--repeg", type=float, default=0.5, help="scalp: re-peg the entry to the touch after N s")
+    g.add_argument("--be-wait", type=float, default=10.0, help="scalp: after --max-hold, offer at entry for N s, then taker out")
     g.add_argument("--slip", type=int, default=1, help="taker entry limit = touch +/- N ticks")
     g.add_argument("--exit-slip", type=int, default=3, help="taker exit limit = touch -/+ N ticks")
     g = ap.add_argument_group("exits")
     g.add_argument("--target", type=float, default=0.06, help="take profit, YES $")
     g.add_argument("--stop", type=float, default=0.03, help="stop loss on the YES mid, $ (held --confirm s)")
-    g.add_argument("--hard-stop", type=float, default=0.06, help="immediate stop on the YES mid, $")
+    g.add_argument("--hard-stop", type=float, default=0.10, help="immediate stop on the YES mid, $")
     g.add_argument("--confirm", type=float, default=0.5, help="s a stop / momentum flip must persist")
     g.add_argument("--min-hold", type=float, default=3.0, help="no momentum-flip exit before N s")
     g.add_argument("--trail", type=float, default=0.03, help="breakout: exit when the YES mid gives back this much from its best, $")
     g.add_argument("--trail-lock", type=float, default=1.0, help="breakout: trailing stop applies while profit <= this, $ (1 = always)")
+    g.add_argument("--fair-stop", type=float, default=0.03, help="breakout: stop when Coinbase fair value is this far against entry, $")
+    g.add_argument("--tp-every", type=float, default=1.0, help="breakout: move the take-profit to the trend fair at most every N s")
     g.add_argument("--rev-bps", type=float, default=4.0, help="breakout: exit when Coinbase moves this much against us over 10 s")
     g.add_argument("--exit-edge", type=float, default=0.0, help="taker exit: when fair - price <= this")
     g.add_argument("--reverse", type=float, default=1.0, help="exit when momentum reverses by this x --mom")
