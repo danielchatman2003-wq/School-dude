@@ -49,6 +49,39 @@ import coinbase_obi as cb
 import live_ws as kx
 
 TICK = 0.001
+# KXBTC15M is "tapered_deci_cent": 0.1c steps below 10c and above 90c, whole cents between
+DEFAULT_RANGES = [{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                  {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                  {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]
+
+
+class Grid:
+    """The market's valid YES prices, from its price_ranges."""
+
+    def __init__(self, ranges=None):
+        ps = set()
+        for r in ranges or DEFAULT_RANGES:
+            a, b, st = float(r["start"]), float(r["end"]), float(r["step"])
+            n = int(round((b - a) / st))
+            ps.update(round(a + i * st, 4) for i in range(n + 1))
+        self.p = sorted(x for x in ps if 0 < x < 1)
+
+    def snap(self, x, up):
+        """Nearest valid price at or above x (up) / at or below x (down)."""
+        import bisect
+        x = round(x, 6)
+        if up:
+            i = bisect.bisect_left(self.p, x - 1e-9)
+            return self.p[min(i, len(self.p) - 1)]
+        i = bisect.bisect_right(self.p, x + 1e-9) - 1
+        return self.p[max(i, 0)]
+
+    def move(self, x, ticks):
+        """x moved by `ticks` valid steps (+ up, - down), clamped to the grid."""
+        import bisect
+        x = self.snap(x, ticks < 0)
+        i = bisect.bisect_left(self.p, x - 1e-9) + ticks
+        return self.p[min(max(i, 0), len(self.p) - 1)]
 
 
 def taker_fee(p, n, mult=1.0):
@@ -154,6 +187,7 @@ class KalshiFeed(kx.Feed):
         self.last = 0.0
         self.on_roll = None
         self.on_trade = None
+        self.final15 = None       # running average of the settlement window (final minute only)
 
     async def handle(self, ws, m, raw, now):
         before = self.market["ticker"] if self.market else None
@@ -163,6 +197,15 @@ class KalshiFeed(kx.Feed):
             self.last = now
         elif t == "trade" and self.on_trade:
             self.on_trade(m.get("msg", {}))
+        elif t == "cfbenchmarks_value" and m.get("msg", {}).get("index_id") == "BRTI":
+            body = m["msg"]
+            f = body.get("last_60s_windowed_average_15min")
+            if f and f.get("value") is not None:
+                self.final15 = {"value": float(f["value"]), "n": f.get("window_size") or 0,
+                                "end_ms": f.get("window_end_ts_exclusive") or 0, "t": now}
+            a60 = body.get("avg_60s_data") or {}
+            if a60.get("value") is not None:
+                self.avg60 = float(a60["value"])
         after = self.market["ticker"] if self.market else None
         if before and after != before and self.on_roll:
             self.on_roll(before, after)
@@ -388,20 +431,49 @@ class Scalper:
         self.sig = {}
         feed.on_roll = self.on_roll
 
+    def grid(self):
+        m = self.feed.market or {}
+        key = m.get("ticker")
+        if getattr(self, "_grid_key", None) != key:
+            self._grid_key, self._grid = key, Grid(m.get("price_ranges"))
+        return self._grid
+
     # ------------------------------------------------------------ model
-    def fair(self, now):
+    def settle_dist(self, now):
+        """Mean and s.d. of the settlement value: the average of the 60 one-second BRTI prints
+        in (close - 60 s, close]. Before the final minute all 60 are still to come; inside it,
+        the prints already taken (Kalshi's last_60s_windowed_average_15min) are locked in and
+        only the remaining ones move with BTC."""
         m = self.feed.market
         mid = self.coin.mid()
-        if not m or mid is None or self.basis is None or not m.get("floor_strike"):
+        if not m or mid is None or self.basis is None:
             return None
-        K = float(m["floor_strike"])
         S = mid + self.basis
-        T = kx.iso(m["close_time"]) - now
+        close = kx.iso(m["close_time"])
+        T = close - now
         if T <= 0:
             return None
         sig = self.ivol or max(self.coin.vol() or 0, self.a.min_vol)
-        var = sig ** 2 * self.eff_t(T)
-        return phi((S - K) / math.sqrt(var)) if var > 0 else float(S >= K)
+        if T > 60:
+            return S, sig * math.sqrt(self.eff_t(T)), 0
+        f = self.feed.final15
+        if f and abs(f["end_ms"] / 1000 - close) < 2 and now - f["t"] < 3:
+            n = min(max(int(f["n"]), 0), 60)
+            r = 60 - n                       # prints still to come
+            mean = (f["value"] * n + S * r) / 60
+            # each future print i (1..r) moves with sqrt(i s); their average's variance:
+            var = sig ** 2 * r * (r + 1) * (2 * r + 1) / 6 / 3600
+            return mean, math.sqrt(var), n
+        return S, sig * math.sqrt(self.eff_t(T)), 0     # final-minute data not in yet
+
+    def fair(self, now):
+        m = self.feed.market
+        d = self.settle_dist(now)
+        if not m or d is None or not m.get("floor_strike"):
+            return None
+        mean, sd, _ = d
+        K = float(m["floor_strike"])
+        return phi((mean - K) / sd) if sd > 0 else float(mean >= K)
 
     @staticmethod
     def eff_t(T):
@@ -595,12 +667,11 @@ class Scalper:
                     await self.cancel(self.exit_order)
                     self.exit_order = None
                 if self.pos and self.can_send(now):
-                    lim = min(max(round(px - d * a.exit_slip * TICK, 4), 0.001), 0.999)
+                    lim = self.grid().move(px, -d * a.exit_slip)
                     await self.ioc("ask" if d > 0 else "bid", lim, abs(self.pos), True, reason)
                 return
             if a.exit == "maker":
-                want = round(self.entry + d * a.target, 4)
-                want = min(max(want, 0.001), 0.999)
+                want = self.grid().snap(self.entry + d * a.target, d > 0)   # ask rounds up, bid down
                 o = self.exit_order
                 if o and (o.count - o.filled != abs(self.pos) or abs(o.price - want) > 1e-9):
                     await self.cancel(o)            # size or price changed: re-place
@@ -629,15 +700,15 @@ class Scalper:
             edge = d * (fair - px) - taker_fee(px, a.size) / a.size
             count = int(min(a.size, depth or 0))
             if edge >= a.edge and count >= 1:
-                lim = round(px + d * a.slip * TICK, 4)
+                lim = self.grid().move(px, d * a.slip)
                 print(f"{ts()} SIGNAL {'YES' if d > 0 else 'NO'} taker, edge {edge:+.4f}")
                 if await self.ioc("bid" if d > 0 else "ask", lim, count, False, f"entry edge {edge:+.4f}") == 0:
                     self.cooldown_until = now + a.cooldown
         else:
             # rest inside the spread if there is room, else join the touch
-            px = yb + a.improve * TICK if d > 0 else ya - a.improve * TICK
-            px = min(px, ya - TICK) if d > 0 else max(px, yb + TICK)
-            px = round(px, 4)
+            g = self.grid()
+            px = g.move(yb, a.improve) if d > 0 else g.move(ya, -a.improve)
+            px = min(px, g.move(ya, -1)) if d > 0 else max(px, g.move(yb, 1))
             if not a.pmin <= px <= a.pmax:
                 return
             edge = d * (fair - px)
@@ -654,12 +725,16 @@ class Scalper:
         rest = "".join(f" [{o.purpose} {o.side} {o.price:.4f} {o.filled:.0f}/{o.count}]"
                        for o in (self.entry_order, self.exit_order) if o)
         f = lambda v, s: format(v, s) if v is not None else "-"  # noqa: E731
-        print(f"{ts()} {m['ticker'] if m else '-'} {T:4.0f}s | CB {f(self.coin.mid(), ',.2f')} "
+        sd = self.settle_dist(now)
+        settle = f"settle {sd[0]:,.2f}±{sd[1]:.0f}" + (f" ({sd[2]}/60 in)" if sd[2] else "") if sd else "settle -"
+        print(f"{ts()} {m['ticker'] if m else '-'} {T:4.0f}s | {settle} avg60 {f(self.feed.avg60, ',.2f')} | CB {f(self.coin.mid(), ',.2f')} "
               f"BRTI {f(self.feed.brti5, ',.2f')} K {m.get('floor_strike') if m else '-'} | YES {f(yb, '.4f')}/"
               f"{f(ya, '.4f')} fair {f(fair, '.4f')} ivol {f(self.ivol, '.1f')} | {self.sig_str()} | {pos}{rest} | "
               f"pnl ${self.pnl:+.2f} ({len(self.trades)}){' HALTED: ' + self.halted if self.halted else ''}")
         self.write({"src": "status", "market": m["ticker"] if m else None, "T": T, "cb_mid": self.coin.mid(),
-                    "brti": self.feed.brti5, "basis": self.basis, "yes_bid": yb, "yes_ask": ya, "fair": fair, "ivol": self.ivol,
+                    "brti": self.feed.brti5, "basis": self.basis, "yes_bid": yb, "yes_ask": ya, "fair": fair, "ivol": self.ivol, "avg60": self.feed.avg60,
+                    "settle_mean": sd[0] if sd else None, "settle_sd": sd[1] if sd else None,
+                    "settle_n": sd[2] if sd else None,
                     **self.sig, "pos": self.pos, "pnl": self.pnl})
 
     async def loop(self, end):
@@ -681,7 +756,7 @@ class Scalper:
             d = 1 if self.pos > 0 else -1
             px = yb if d > 0 else ya
             if px is not None:
-                lim = min(max(round(px - d * self.a.exit_slip * TICK, 4), 0.001), 0.999)
+                lim = self.grid().move(px, -d * self.a.exit_slip)
                 await self.ioc("ask" if d > 0 else "bid", lim, abs(self.pos), True, "shutdown")
 
     def summary(self):
