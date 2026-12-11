@@ -119,7 +119,8 @@ async def run(args):
                             st.nbook += 1
                             if log:
                                 log.write(json.dumps({"src": "kbook", "bid": st.book.yes_bid(),
-                                                      "ask": st.book.yes_ask(), "recv": now}) + "\n")
+                                                      "ask": st.book.yes_ask(), "k_ts": body.get("ts_ms"),
+                                                      "recv": now}) + "\n")
                         elif t == "error":
                             print("kalshi error:", body, flush=True)
                     if now >= next_print:
