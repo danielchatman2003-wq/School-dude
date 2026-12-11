@@ -844,11 +844,8 @@ class Trader:
                     opp = (fc["h"] - max(fc["o"], fc["c"])) / rng if dd > 0 else (min(fc["o"], fc["c"]) - fc["l"]) / rng
                     if opp >= 0.4 and rng >= 0.5 * (cs["vol"]["atr_1m"] or 0):
                         why = f"long opposing wick on the 1m candle ({opp:.0%})"
-                if cs["1m"]["slowing"]:
-                    why = why or "1m momentum slowing"
-                lm = cs["1m"]["last"]
-                if (p_now - (lm["h"] + lm["l"]) / 2) * dd < 0:
-                    why = why or "price back through the last 1m candle's midpoint"
+                # (1m "slowing" / midpoint are minute-scale signals - too slow for a
+                #  seconds-long scalp, they only cut winners; momentum exits use BRTI itself)
                 if why:
                     return why                          # out NOW, profit or loss
             # 3c STOP: Kalshi's price is 3 cents (or more) against our entry -> sell now
