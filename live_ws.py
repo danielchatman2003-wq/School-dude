@@ -253,22 +253,41 @@ class Feed:
                "lat_cf_ms": med(self.lat["cf"])}
         if self.log:
             self.log.write(json.dumps({"src": "metrics", **row}) + "\n")
+        # the NO side is the mirror: NO bid = best NO bid, NO ask = 1 - best YES bid
+        nb, nbq = (round(1 - ya, 4), yaq) if ya is not None else (None, None)
+        na, naq = (round(1 - yb, 4), ybq) if yb is not None else (None, None)
+        taker = lt.get("taker_outcome_side", lt.get("taker_side", "-"))
         print(f"{time.strftime('%H:%M:%S')} {self.market['ticker']} K {strike} {left:4.0f}s left | "
-              f"BRTI {fmt(self.brti5, ',.2f')} avg60 {self.avg60} | YES {fmt(yb, '.4f')} x{fmt(ybq, '.0f')} / "
-              f"{fmt(ya, '.4f')} x{fmt(yaq, '.0f')} OBI1 {fmt(obi1, '+.2f')} OFI {self.book.ofi:+.0f} | "
-              f"last {lt.get('yes_price_dollars', '-')} x{lt.get('count_fp', '-')} | taker Y/N "
-              f"{self.taker_yes:.0f}/{self.taker_no:.0f} | lag ms book {med(self.lat['book']):.0f} "
-              f"trade {med(self.lat['trade']):.0f} CF {med(self.lat['cf']):.0f}")
+              f"BRTI {fmt(self.brti5, ',.2f')} avg60 {self.avg60}\n"
+              f"    YES bid {fmt(yb, '.4f')} x{fmt(ybq, '.0f')}  ask {fmt(ya, '.4f')} x{fmt(yaq, '.0f')}   "
+              f"NO bid {fmt(nb, '.4f')} x{fmt(nbq, '.0f')}  ask {fmt(na, '.4f')} x{fmt(naq, '.0f')}   "
+              f"OBI1 {fmt(obi1, '+.2f')} OFI {self.book.ofi:+.0f} (+ = toward YES)\n"
+              f"    last YES {lt.get('yes_price_dollars', '-')} / NO {lt.get('no_price_dollars', '-')} "
+              f"x{lt.get('count_fp', '-')} taker {taker} | taker YES/NO {self.taker_yes:.0f}/{self.taker_no:.0f} | "
+              f"lag ms book {med(self.lat['book']):.0f} trade {med(self.lat['trade']):.0f} "
+              f"CF {med(self.lat['cf']):.0f}")
         if self.a.book:
-            bids, asks = self.book.ladder(self.a.book)
-            for p, q in reversed(asks):
-                print(f"    ASK {p:.4f}  {q:>10.2f}")
-            print("    ----")
-            for p, q in bids:
-                print(f"    BID {p:.4f}  {q:>10.2f}")
+            self.print_books(self.a.book)
         self.book.ofi = self.taker_yes = self.taker_no = 0.0
         for v in self.lat.values():
             v.clear()
+
+    def print_books(self, n):
+        """YES book and NO book side by side. Each side's bids are its own resting orders;
+        its asks are the other side's bids (a NO bid at p sells YES at 1 - p, and vice versa)."""
+        yes_bids = sorted(self.book.yes.items(), reverse=True)[:n]
+        no_bids = sorted(self.book.no.items(), reverse=True)[:n]
+        yes_asks = [(round(1 - p, 4), q) for p, q in no_bids]     # best (lowest) first
+        no_asks = [(round(1 - p, 4), q) for p, q in yes_bids]
+        cell = lambda r: f"{r[0]:.4f} {r[1]:>10.2f}" if r else " " * 17  # noqa: E731
+        print(f"    {'YES':^24}   {'NO':^24}")
+        for i in reversed(range(n)):
+            print(f"    ask {cell(yes_asks[i] if i < len(yes_asks) else None)}   "
+                  f"ask {cell(no_asks[i] if i < len(no_asks) else None)}")
+        print(f"    {'-' * 21}   {'-' * 21}")
+        for i in range(n):
+            print(f"    bid {cell(yes_bids[i] if i < len(yes_bids) else None)}   "
+                  f"bid {cell(no_bids[i] if i < len(no_bids) else None)}")
 
 
 async def main(a):
