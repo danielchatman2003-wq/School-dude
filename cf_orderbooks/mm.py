@@ -561,9 +561,16 @@ class Trader:
         xm, ym = (n_ - 1) / 2, sum(dist) / n_
         sxx = sum((i - xm) ** 2 for i in range(n_)) or 1e-9
         slope = sum((i - xm) * (y - ym) for i, y in enumerate(dist)) / sxx
-        net = slope * (n_ - 1)                     # fitted $ move over the window
-        d = 1 if net > 0 else -1
+        net = slope * (n_ - 1)                     # fitted $ move over the history we have
         dist_now = dist[-1]
+        span = n_ - 1                              # seconds of history actually used
+        # DIRECTION (user): where price is vs the strike as a whole. Clearly below the
+        # strike and not climbing back -> DOWN; clearly above and not falling back -> UP.
+        # Near the strike, the trend decides.
+        if abs(dist_now) >= a.scalp_trend and net * (1 if dist_now > 0 else -1) > -a.scalp_trend:
+            d = 1 if dist_now > 0 else -1
+        else:
+            d = 1 if net > 0 else -1
         avg_trend = avg_now - avg_b
         lead = p_now - avg_now
         agree, seen = 0, 0
@@ -574,7 +581,7 @@ class Trader:
             if old is None:
                 continue
             seen += 1
-            if (dq[-1][1] - old) * d >= a.scalp_agree_move:
+            if (dq[-1][1] - old) * d > -a.scalp_agree_move:     # not moving against us
                 agree += 1
         base = statistics.median([v for _, v in self.sigma_hist]) if len(self.sigma_hist) >= 60 else sig
         self.last_vol_ratio = sig / base if base else 1.0
@@ -601,14 +608,18 @@ class Trader:
         moves = [y - x for x, y in zip(secs, secs[1:]) if abs(y - x) > 0.25]
         flips = sum(1 for x, y in zip(moves, moves[1:]) if x * y < 0)
         # flip-flopping only counts as chop when there is no trend vs the strike overall
-        chop_now = crosses >= a.chop_cross or (flips >= a.chop_flips and abs(net) < a.scalp_trend)
+        # chop = up/down fighting AROUND THE STRIKE: strike crossings, or second-by-second
+        # flip-flopping while price is still close to the strike. Far from the strike, a
+        # sideways wiggle is not chop.
+        chop_now = crosses >= a.chop_cross or (flips >= a.chop_flips and abs(dist_now) < a.scalp_trend
+                                                and abs(net) < a.scalp_trend)
         if chop_now:
             self.last_chop = now
         state = "CHOP" if chop_now else ("UP" if d > 0 else "DOWN")
         chop_recent = now - getattr(self, "last_chop", -1e9) < a.chop_wait
         self.last_signal = (f"{state}  strike crosses {crosses}/{a.chop_window:g}s (chop at {a.chop_cross})"
                             f"  1s flips {flips}/{len(moves)} (chop at {a.chop_flips})  candles: {cdesc}"
-                            f"\n          vs strike {dist_now:+.2f}  trend {net:+.2f}$/{tw:.0f}s (need {a.scalp_trend:g})  clean {er:.0%}"
+                            f"\n          vs strike {dist_now:+.2f}  trend {net:+.2f}$/{span:.0f}s (need {a.scalp_trend:g})  clean {er:.0%}"
                             f"  60-RTI avg {avg_now:,.2f} moved {avg_trend:+.2f}/{a.scalp_build:g}s"
                             f"  BRTI vs avg {lead:+.2f}  exchanges agree {agree}/{seen}"
                             f"  vol x{self.last_vol_ratio:.2f} -> target {self.scalp_target_c()}c"
@@ -618,8 +629,9 @@ class Trader:
         if chop_recent:
             self.last_signal = f"CHOP in the last {a.chop_wait:.0f}s - not trading  " + self.last_signal
             return 0
-        if abs(net) < a.scalp_trend or avg_trend * d < a.scalp_avg_trend \
-                or lead * d <= 0 or seen < 10 or agree < a.scalp_agree * seen:
+        clear = abs(dist_now) >= a.scalp_trend or abs(net) >= a.scalp_trend
+        avg_side = (avg_now - (self.offset or 0.0) - b.strike) * d
+        if not clear or avg_side <= 0 or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         ok, why = self.context_ok(d, p_now, b)
         # context is shown, not a gate: the user's rule is "direction is clear -> scalp it"
