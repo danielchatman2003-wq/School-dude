@@ -634,7 +634,9 @@ class Trader:
             return 0
         clear = abs(dist_now) >= a.scalp_trend or abs(net) >= a.scalp_trend
         avg_side = (avg_now - (self.offset or 0.0) - b.strike) * d
-        if not clear or avg_side <= 0 or seen < 10 or agree < a.scalp_agree * seen:
+        # 60-RTI average must not be moving against the direction (moves TOWARD the strike
+        # count too: the user scalps moves toward or away from the price to beat)
+        if not clear or avg_trend * d < -a.scalp_avg_trend or seen < 10 or agree < a.scalp_agree * seen:
             return 0
         ok, why = self.context_ok(d, p_now, b)
         # context is shown, not a gate: the user's rule is "direction is clear -> scalp it"
