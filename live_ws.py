@@ -1,14 +1,21 @@
-"""Standalone, read-only: the full Kalshi feed over one authenticated WebSocket.
+"""Standalone, read-only: Kalshi's 15-minute BTC market (KXBTC15M) over one authenticated
+WebSocket, following docs.kalshi.com (WebSocket connection, orderbook_delta, ticker, trade,
+cfbenchmarks_value channels).
 
-  CF Benchmarks   cfbenchmarks_value_5hz + cfbenchmarks_value (BRTI)
-  Trading         orderbook_delta (full book kept), ticker, trade, market_lifecycle_v2
-                  for the open KXBTC15M market, rolling to the next one at close
+  orderbook_delta   full YES/NO book: snapshot, then real-time deltas; seq checked per
+                    subscription, a gap triggers update_subscription get_snapshot
+  ticker, trade     best bid/ask, last trade, volume, open interest
+  cfbenchmarks_*    BRTI 5 Hz and 1 Hz with the 60 s average (the settlement index)
 
-Places no orders. Credentials come from the environment, never the repo:
+Rolls to the next KXBTC15M market when the current one closes (update_subscription
+add_markets / delete_markets) and reconnects (re-subscribing) if the server drops us.
+Places no orders.
+
     export KALSHI_API_KEY_ID=...
     export KALSHI_PRIVATE_KEY_PATH=/path/to/key.pem
-    python live_ws.py                       # summary line once a second
-    python live_ws.py --raw --log k.jsonl   # also print every message; log all of them
+    python live_ws.py                        # one line per second
+    python live_ws.py --book 10 --log k.jsonl
+    python live_ws.py --raw                  # also print every message
 """
 import argparse
 import asyncio
@@ -24,22 +31,26 @@ import websockets
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
-REST = "https://api.elections.kalshi.com/trade-api/v2"
+HOST = "api.elections.kalshi.com"      # docs: production, "also supported" host
+REST = f"https://{HOST}/trade-api/v2"
 WS_PATH = "/trade-api/ws/v2"
-WS_URL = "wss://api.elections.kalshi.com" + WS_PATH
+WS_URL = f"wss://{HOST}{WS_PATH}"
+SERIES = "KXBTC15M"
 
 
+# ---------------------------------------------------------------- auth / REST
 def load_key():
     with open(os.environ["KALSHI_PRIVATE_KEY_PATH"], "rb") as f:
         return os.environ["KALSHI_API_KEY_ID"], serialization.load_pem_private_key(f.read(), password=None)
 
 
-def auth_headers(key_id, key):
+def auth_headers(key_id, key, method="GET", path=WS_PATH):
+    """KALSHI-ACCESS-* headers: sign timestamp_ms + method + path."""
     ts = str(int(time.time() * 1000))
-    msg = (ts + "GET" + WS_PATH).encode()
+    msg = (ts + method + path).encode()
     if isinstance(key, ed25519.Ed25519PrivateKey):
         sig = key.sign(msg)
-    else:  # RSA: PSS / SHA-256
+    else:  # RSA: PSS / SHA-256, salt = digest length
         sig = key.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
                                         salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
     return {"KALSHI-ACCESS-KEY": key_id,
@@ -51,22 +62,28 @@ def iso(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 
-def next_market(series="KXBTC15M"):
-    q = urllib.parse.urlencode({"series_ticker": series, "status": "open", "limit": 20})
+def next_market():
+    """The open KXBTC15M market that closes soonest."""
+    q = urllib.parse.urlencode({"series_ticker": SERIES, "status": "open", "limit": 50})
     with urllib.request.urlopen(f"{REST}/markets?{q}", timeout=10) as r:
         ms = [m for m in json.loads(r.read())["markets"] if iso(m["close_time"]) > time.time()]
     return min(ms, key=lambda m: m["close_time"]) if ms else None
 
 
+# ---------------------------------------------------------------- book
 class Book:
-    """Kalshi book: resting YES bids and NO bids, price (dollars) -> contracts."""
+    """Kalshi book: resting YES bids and NO bids, price in dollars -> contracts.
+    A NO bid at p is a YES ask at 1 - p."""
 
     def __init__(self):
         self.yes, self.no = {}, {}
+        self.prev = None
+        self.ofi = 0.0
 
     def snapshot(self, m):
         self.yes = {float(p): float(q) for p, q in m.get("yes_dollars_fp", [])}
         self.no = {float(p): float(q) for p, q in m.get("no_dollars_fp", [])}
+        self.prev = None
 
     def delta(self, m):
         side = self.yes if m["side"] == "yes" else self.no
@@ -76,102 +93,207 @@ class Book:
             side.pop(p, None)
         else:
             side[p] = q
+        self._ofi()
 
     def top(self):
+        """(yes bid, size, yes ask, size)"""
         yb = max(self.yes) if self.yes else None
         nb = max(self.no) if self.no else None
-        ya = round(1 - nb, 4) if nb is not None else None   # a NO bid at p is a YES ask at 1-p
-        return yb, self.yes.get(yb), ya, self.no.get(nb)
+        return (yb, self.yes.get(yb), round(1 - nb, 4) if nb is not None else None, self.no.get(nb))
+
+    def _ofi(self):
+        """Cont-Kukanov-Stoikov OFI on the YES top of book, in contracts."""
+        yb, qb, ya, qa = self.top()
+        if yb is None or ya is None:
+            return
+        if self.prev:
+            pb0, qb0, pa0, qa0 = self.prev
+            e = (qb if yb >= pb0 else 0) - (qb0 if yb <= pb0 else 0) \
+                - (qa if ya <= pa0 else 0) + (qa0 if ya >= pa0 else 0)
+            self.ofi += e
+        self.prev = (yb, qb, ya, qa)
+
+    def obi(self, n=1):
+        bids = sorted(self.yes.items(), reverse=True)[:n]
+        asks = sorted(self.no.items(), reverse=True)[:n]          # best YES ask first
+        b, a = sum(q for _, q in bids), sum(q for _, q in asks)
+        return (b - a) / (b + a) if b + a else None
+
+    def ladder(self, n):
+        asks = [(round(1 - p, 4), q) for p, q in sorted(self.no.items(), reverse=True)[:n]]
+        bids = sorted(self.yes.items(), reverse=True)[:n]
+        return bids, asks
 
 
-async def run(a, key_id, key, log, st):
-    async with websockets.connect(WS_URL, additional_headers=auth_headers(key_id, key),
-                                  ping_interval=10, max_size=2 ** 24) as ws:
-        print("connected", WS_URL)
-        await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
-            "channels": ["cfbenchmarks_value_5hz", "cfbenchmarks_value"], "index_ids": ["BRTI"]}}))
-        await ws.send(json.dumps({"id": 2, "cmd": "subscribe", "params": {"channels": ["market_lifecycle_v2"]}}))
-        msg_id, mkt_sid = 3, []
+# ---------------------------------------------------------------- feed
+class Feed:
+    def __init__(self, a, key_id, key, log):
+        self.a, self.key_id, self.key, self.log = a, key_id, key, log
+        self.market = None          # REST market dict
+        self.book = Book()
+        self.sids = {}              # channel -> sid
+        self.seq = {}               # sid -> last seq
+        self.msg_id = 0
+        self.counts = {}
+        self.ticker = self.last_trade = None
+        self.brti5 = self.avg60 = None
+        self.lat = {"book": [], "trade": [], "cf": []}    # ms, exchange ts -> our receive
+        self.vol_contracts = 0.0
+        self.taker_yes = self.taker_no = 0.0
 
-        async def roll():
-            nonlocal msg_id
-            m = await asyncio.to_thread(next_market) if not a.market else {"ticker": a.market, "close_time": None}
-            if not m or m["ticker"] == st["ticker"]:
-                return
-            if mkt_sid:
-                await ws.send(json.dumps({"id": msg_id, "cmd": "unsubscribe", "params": {"sids": mkt_sid[:]}}))
-                msg_id += 1
-                mkt_sid.clear()
-            st.update(ticker=m["ticker"], close=iso(m["close_time"]) if m["close_time"] else None,
-                      strike=m.get("floor_strike"), book=Book())
-            print("market", m["ticker"], "strike", st["strike"], "closes", m["close_time"])
-            await ws.send(json.dumps({"id": msg_id, "cmd": "subscribe", "params": {
-                "channels": ["orderbook_delta", "ticker", "trade"], "market_ticker": m["ticker"]}}))
-            st["book_sub_id"] = msg_id
-            msg_id += 1
+    async def send(self, ws, cmd, params):
+        self.msg_id += 1
+        await ws.send(json.dumps({"id": self.msg_id, "cmd": cmd, "params": params}))
 
-        await roll()
-        next_print = time.time() + 1
-        while time.time() < st["end"]:
-            if st["close"] and time.time() > st["close"] + 2:
-                await roll()
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
-            except asyncio.TimeoutError:
-                raw = None
-            now = time.time()
-            if raw is not None:
-                m = json.loads(raw)
-                t, body = m.get("type"), m.get("msg", {})
-                st["counts"][t] = st["counts"].get(t, 0) + 1
-                if log:
-                    log.write(json.dumps({"recv": now, **m}) + "\n")
-                if a.raw:
-                    print(f"{now:.3f}", raw[:400])
-                if t == "subscribed" and m.get("id") == st.get("book_sub_id"):
-                    mkt_sid.append(body.get("sid"))
-                elif t == "error":
-                    print("ERROR", body)
-                elif t == "cfbenchmarks_value_5hz" and body.get("index_id") == "BRTI":
-                    st["brti5"] = float(body["value_usd"])
-                    st["cf_lat"] = now * 1000 - body["source_ts_ms"]
-                elif t == "cfbenchmarks_value" and body.get("index_id") == "BRTI":
-                    st["avg60"] = (body.get("avg_60s_data") or {}).get("value")
-                elif t == "orderbook_snapshot" and body.get("market_ticker") == st["ticker"]:
-                    st["book"].snapshot(body)
-                elif t == "orderbook_delta" and body.get("market_ticker") == st["ticker"]:
-                    st["book"].delta(body)
-                elif t == "trade" and body.get("market_ticker") == st["ticker"]:
-                    st["last_trade"] = body
-            if now >= next_print:
-                next_print = now + 1
-                yb, ybq, ya, yaq = st["book"].top() if st["book"] else (None,) * 4
-                lt = st.get("last_trade") or {}
-                print(f"{time.strftime('%H:%M:%S')} BRTI {st.get('brti5')} avg60 {st.get('avg60')} "
-                      f"cf->us {st.get('cf_lat', 0):.0f}ms | {st['ticker']} YES {yb}x{ybq} / {ya}x{yaq} "
-                      f"last {lt.get('yes_price_dollars')} x{lt.get('count_fp')}")
+    async def roll(self, ws):
+        m = await asyncio.to_thread(next_market) if not self.a.market else \
+            {"ticker": self.a.market, "close_time": None, "floor_strike": None}
+        if not m or (self.market and m["ticker"] == self.market["ticker"]):
+            return
+        old = self.market["ticker"] if self.market else None
+        self.market, self.book = m, Book()
+        print(f"market {m['ticker']}  strike {m.get('floor_strike')}  closes {m['close_time']}")
+        new = [m["ticker"]]
+        for ch in ("orderbook_delta", "ticker", "trade"):
+            if ch in self.sids:
+                await self.send(ws, "update_subscription",
+                                {"sids": [self.sids[ch]], "market_tickers": new, "action": "add_markets"})
+                if old:
+                    await self.send(ws, "update_subscription",
+                                    {"sids": [self.sids[ch]], "market_tickers": [old], "action": "delete_markets"})
+            else:
+                await self.send(ws, "subscribe", {"channels": [ch], "market_tickers": new})
+
+    async def run(self):
+        async with websockets.connect(WS_URL, additional_headers=auth_headers(self.key_id, self.key),
+                                      ping_interval=10, max_size=2 ** 24) as ws:
+            print("connected", WS_URL)
+            self.sids, self.seq, self.market = {}, {}, None    # subscriptions don't survive a reconnect
+            await self.send(ws, "subscribe", {"channels": ["cfbenchmarks_value_5hz"], "index_ids": ["BRTI"]})
+            await self.send(ws, "subscribe", {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]})
+            await self.roll(ws)
+            next_print = time.time() + 1
+            while True:
+                if self.market and self.market.get("close_time") and time.time() > iso(self.market["close_time"]) + 2:
+                    await self.roll(ws)
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    raw = None
+                now = time.time()
+                if raw is not None:
+                    await self.handle(ws, json.loads(raw), raw, now)
+                if now >= next_print:
+                    next_print = now + self.a.interval
+                    self.report()
+
+    async def handle(self, ws, m, raw, now):
+        t, body, sid = m.get("type"), m.get("msg", {}), m.get("sid")
+        self.counts[t] = self.counts.get(t, 0) + 1
+        if self.log:
+            self.log.write(json.dumps({"recv": now, **m}) + "\n")
+        if self.a.raw:
+            print(f"{now:.3f}", raw[:400])
+        if sid is not None and m.get("seq") is not None:
+            last = self.seq.get(sid)
+            if last is not None and m["seq"] != last + 1 and sid == self.sids.get("orderbook_delta"):
+                print(f"seq gap on book ({last} -> {m['seq']}); requesting snapshot")
+                await self.send(ws, "update_subscription", {"sids": [sid], "action": "get_snapshot",
+                                                            "market_tickers": [self.market["ticker"]]})
+            self.seq[sid] = m["seq"]
+        mt = body.get("market_ticker") if isinstance(body, dict) else None
+        cur = self.market["ticker"] if self.market else None
+        if t == "subscribed":
+            self.sids[body["channel"]] = body["sid"]
+        elif t == "error":
+            print("ERROR", body)
+        elif t == "orderbook_snapshot" and mt == cur:
+            self.book.snapshot(body)
+            if not body.get("yes_dollars_fp") and not body.get("no_dollars_fp") and self.market.get("close_time") \
+                    and now > iso(self.market["close_time"]):
+                await self.roll(ws)          # empty snapshot: market determined
+        elif t == "orderbook_delta" and mt == cur:
+            self.book.delta(body)
+            if body.get("ts_ms"):
+                self.lat["book"].append(now * 1000 - body["ts_ms"])
+        elif t == "ticker" and mt == cur:
+            self.ticker = body
+        elif t == "trade" and mt == cur:
+            self.last_trade = body
+            n = float(body.get("count_fp") or 0)
+            self.vol_contracts += n
+            if body.get("taker_outcome_side", body.get("taker_side")) == "yes":
+                self.taker_yes += n
+            else:
+                self.taker_no += n
+            if body.get("ts_ms"):
+                self.lat["trade"].append(now * 1000 - body["ts_ms"])
+        elif t == "cfbenchmarks_value_5hz" and body.get("index_id") == "BRTI":
+            self.brti5 = float(body["value_usd"])
+            self.lat["cf"].append(now * 1000 - body["source_ts_ms"])
+        elif t == "cfbenchmarks_value" and body.get("index_id") == "BRTI":
+            self.avg60 = (body.get("avg_60s_data") or {}).get("value")
+
+    def report(self):
+        if not self.market:
+            print("no open market")
+            return
+        yb, ybq, ya, yaq = self.book.top()
+        med = lambda x: sorted(x)[len(x) // 2] if x else float("nan")  # noqa: E731
+        lt = self.last_trade or {}
+        strike = self.market.get("floor_strike")
+        left = iso(self.market["close_time"]) - time.time() if self.market.get("close_time") else 0
+        fmt = lambda v, f: format(v, f) if v is not None else "-"  # noqa: E731
+        obi1 = self.book.obi(1)
+        row = {"ts": time.time(), "market": self.market["ticker"], "strike": strike, "brti": self.brti5,
+               "avg60": self.avg60, "yes_bid": yb, "yes_bid_size": ybq, "yes_ask": ya, "yes_ask_size": yaq,
+               "obi1": obi1, "obi5": self.book.obi(5), "ofi": self.book.ofi,
+               "taker_yes": self.taker_yes, "taker_no": self.taker_no,
+               "lat_book_ms": med(self.lat["book"]), "lat_trade_ms": med(self.lat["trade"]),
+               "lat_cf_ms": med(self.lat["cf"])}
+        if self.log:
+            self.log.write(json.dumps({"src": "metrics", **row}) + "\n")
+        print(f"{time.strftime('%H:%M:%S')} {self.market['ticker']} K {strike} {left:4.0f}s left | "
+              f"BRTI {fmt(self.brti5, ',.2f')} avg60 {self.avg60} | YES {fmt(yb, '.4f')} x{fmt(ybq, '.0f')} / "
+              f"{fmt(ya, '.4f')} x{fmt(yaq, '.0f')} OBI1 {fmt(obi1, '+.2f')} OFI {self.book.ofi:+.0f} | "
+              f"last {lt.get('yes_price_dollars', '-')} x{lt.get('count_fp', '-')} | taker Y/N "
+              f"{self.taker_yes:.0f}/{self.taker_no:.0f} | lag ms book {med(self.lat['book']):.0f} "
+              f"trade {med(self.lat['trade']):.0f} CF {med(self.lat['cf']):.0f}")
+        if self.a.book:
+            bids, asks = self.book.ladder(self.a.book)
+            for p, q in reversed(asks):
+                print(f"    ASK {p:.4f}  {q:>10.2f}")
+            print("    ----")
+            for p, q in bids:
+                print(f"    BID {p:.4f}  {q:>10.2f}")
+        self.book.ofi = self.taker_yes = self.taker_no = 0.0
+        for v in self.lat.values():
+            v.clear()
 
 
 async def main(a):
     key_id, key = load_key()
     log = open(a.log, "a", buffering=1) if a.log else None
-    st = {"end": time.time() + a.seconds if a.seconds else float("inf"), "counts": {},
-          "ticker": None, "close": None, "strike": None, "book": None}
-    while time.time() < st["end"]:
+    feed = Feed(a, key_id, key, log)
+    end = time.time() + a.seconds if a.seconds else float("inf")
+    while time.time() < end:
         try:
-            await run(a, key_id, key, log, st)
+            await asyncio.wait_for(feed.run(), timeout=max(end - time.time(), 0.1) if a.seconds else None)
+        except asyncio.TimeoutError:
+            break
         except (websockets.exceptions.WebSocketException, OSError) as e:
-            print("reconnecting after", repr(e))
-            st["ticker"] = None
+            print("reconnecting after", repr(e)[:200])
             await asyncio.sleep(1)
-    print("message counts:", st["counts"])
+    print("message counts:", feed.counts)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=0, help="0 = run until stopped")
-    ap.add_argument("--log")
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--book", type=int, default=0, metavar="N", help="print the YES ladder, N levels a side")
     ap.add_argument("--market", help="a fixed market ticker instead of the open KXBTC15M one")
+    ap.add_argument("--log")
     ap.add_argument("--raw", action="store_true", help="print every message")
     try:
         asyncio.run(main(ap.parse_args()))
