@@ -689,20 +689,15 @@ class Trader:
                 return False, f"15m support {m15['support']:,.0f} only {m15['to_sup']:.0f} away"
             if any(x[0] == "support" for x in m15["rejection"]):
                 return False, "15m rejection at support"
-        # 2. 5m trend, and the 1m direction agrees
-        if m5["trend"] != d:
-            return False, f"5m is {m5['label']}"
-        if m1["dir"] != d:
-            return False, "1m candle against the 5m trend"
-        # 3. 1m trigger: strong body, no long opposing wick, 2+ in a row, momentum not slowing
-        if not m1["strong"]:
-            return False, f"1m body weak ({m1['body']:.0%}, opposing wick {m1['opposing_wick']:.0%})"
+        # 2. 5m / 1m must not be AGAINST the direction (a range is fine: the direction
+        #    itself comes from BRTI vs the strike over the window)
+        if m5["trend"] == -d:
+            return False, f"5m is {m5['label']} (against us)"
+        if m1["dir"] == -d:
+            return False, "1m candle against us"
+        # 3. 1m: no long opposing wick (rejection)
         if m1["long_opposing_wick"]:
             return False, "1m long opposing wick"
-        if m1["consecutive"] < 2:
-            return False, "only 1 consecutive 1m candle"
-        if m1["slowing"]:
-            return False, "1m momentum slowing"
         # 4. averages: BRTI beyond VWAP and TWAP, EMA9 vs EMA21 our way
         if vt["vwap"] is None or (price - vt["vwap"]) * d <= 0:
             return False, "BRTI on the wrong side of VWAP"
