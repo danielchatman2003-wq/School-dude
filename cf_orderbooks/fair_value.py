@@ -30,13 +30,13 @@ def fee(price: float) -> float:
 
 
 if __name__ == "__main__":
-    strike = 100_000.0
+    strike = 47_000.0      # around tonight's BTC level
     print(f"{'BTC price':>10} {'strike':>9} {'distance':>9} {'secs left':>9} "
           f"{'move left':>9} {'P(YES)':>7} {'fee @P':>7}")
     for btc, secs in [
-        (100_000, 900), (100_020, 900), (99_980, 900),
-        (100_020, 300), (100_020, 60), (100_020, 10),
-        (100_050, 600), (99_950, 600), (100_005, 30), (100_000, 1),
+        (47_000, 900), (47_020, 900), (46_980, 900),
+        (47_020, 300), (47_020, 60), (47_020, 10),
+        (47_050, 600), (46_950, 600), (47_005, 30), (47_000, 1),
     ]:
         p = fair_yes_probability(btc, strike, secs)
         print(f"{btc:>10,.0f} {strike:>9,.0f} {calculate_distance(btc, strike):>+9.0f} {secs:>9} "
@@ -45,4 +45,4 @@ if __name__ == "__main__":
     print("\nsame position (+$20, 300 s left) at different volatility:")
     for vol in (0.5, 0.8, 1.5, 3.0):
         print(f"  vol {vol:>3} $/sqrt(s): move left {estimate_remaining_move(300, vol):6.2f}  "
-              f"P(YES) {fair_yes_probability(100_020, strike, 300, vol):.3f}")
+              f"P(YES) {fair_yes_probability(47_020, strike, 300, vol):.3f}")
